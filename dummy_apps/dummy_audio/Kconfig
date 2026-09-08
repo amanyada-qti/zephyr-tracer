@@ -1,0 +1,13 @@
+# =============================================================================
+# dummy_audio/Kconfig
+# =============================================================================
+
+config DUMMY_AUDIO_ENABLED
+	bool "Enable dummy audio module (codec simulation)"
+	default n
+	depends on DUMMY_APPS_ENABLED
+	help
+	  Simulates an audio codec pipeline with two threads:
+	    aud_decoder: 50Hz decode, 1x512B slab audio frame, ~20% CPU
+	    aud_mixer:   50Hz mixing, 256B heap mix buffer, ~10% CPU
+	  Stack sizes: aud_decoder=1280B, aud_mixer=896B (unique per design).

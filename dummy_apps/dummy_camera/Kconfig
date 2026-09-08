@@ -1,0 +1,13 @@
+# =============================================================================
+# dummy_camera/Kconfig
+# =============================================================================
+
+config DUMMY_CAMERA_ENABLED
+	bool "Enable dummy camera module (ISP pipeline simulation)"
+	default n
+	depends on DUMMY_APPS_ENABLED
+	help
+	  Simulates a camera ISP pipeline with two threads:
+	    cam_capture: 10fps frame capture, 1KB heap frame buffer, ~15% CPU
+	    cam_isp:     10fps ISP processing, 4x128B slab metadata, ~20% CPU
+	  Stack sizes: cam_capture=1536B, cam_isp=2048B (unique per design).

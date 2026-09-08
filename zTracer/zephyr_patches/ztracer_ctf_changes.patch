@@ -1,0 +1,201 @@
+diff --git a/include/zephyr/tracing/tracing.h b/include/zephyr/tracing/tracing.h
+index e4411fe7884..d7b9545cda5 100644
+--- a/include/zephyr/tracing/tracing.h
++++ b/include/zephyr/tracing/tracing.h
+@@ -2441,6 +2441,19 @@
+  */
+ #define sys_trace_named_event(name, arg0, arg1)
+ 
++/**
++ * @brief Called by user to generate named events with extended arguments
++ *
++ * Extended variant supports up to 60-character event names and 4 arguments.
++ *
++ * @param name name of event (up to 60 characters)
++ * @param arg0 arbitrary user-provided data for this event
++ * @param arg1 arbitrary user-provided data for this event
++ * @param arg2 arbitrary user-provided data for this event
++ * @param arg3 arbitrary user-provided data for this event
++ */
++#define sys_trace_named_event_ext(name, arg0, arg1, arg2, arg3)
++
+ /** @} */ /* end of subsys_tracing_apis_named */
+ 
+ /**
+diff --git a/subsys/tracing/ctf/ctf_top.c b/subsys/tracing/ctf/ctf_top.c
+index 65c41062cfe..64139692f68 100644
+--- a/subsys/tracing/ctf/ctf_top.c
++++ b/subsys/tracing/ctf/ctf_top.c
+@@ -30,11 +30,20 @@ void sys_trace_k_thread_switched_out(void)
+ {
+ 	ctf_bounded_string_t name = {"unknown"};
+ 	struct k_thread *thread;
++	uint32_t cpu_id;
++	int8_t prio;
+ 
+ 	thread = k_sched_current_thread_query();
+ 	_get_thread_name(thread, &name);
+ 
+-	ctf_top_thread_switched_out((uint32_t)(uintptr_t)thread, name);
++	/* Native CTF thread_switched_out now carries CPU ID and priority.
++	 * Field order must match metadata and ctf_top_thread_switched_out():
++	 *   cpu_id, thread_id, prio, name
++	 */
++	cpu_id = (uint32_t)thread->base.cpu;
++	prio = (int8_t)thread->base.prio;
++
++	ctf_top_thread_switched_out(cpu_id, (uint32_t)(uintptr_t)thread, prio, name);
+ }
+ 
+ void sys_trace_k_thread_user_mode_enter(void)
+@@ -59,11 +68,21 @@ void sys_trace_k_thread_switched_in(void)
+ {
+ 	struct k_thread *thread;
+ 	ctf_bounded_string_t name = {"unknown"};
++	uint32_t cpu_id;
++	int8_t prio;
+ 
+ 	thread = k_sched_current_thread_query();
+ 	_get_thread_name(thread, &name);
+ 
+-	ctf_top_thread_switched_in((uint32_t)(uintptr_t)thread, name);
++	/* Native CTF thread_switched_in now carries CPU ID and priority.
++	 * Use the scheduler-maintained CPU assignment for the current thread.
++	 * Field order must match metadata and ctf_top_thread_switched_in():
++	 *   cpu_id, thread_id, prio, name
++	 */
++	cpu_id = (uint32_t)thread->base.cpu;
++	prio = (int8_t)thread->base.prio;
++
++	ctf_top_thread_switched_in(cpu_id, (uint32_t)(uintptr_t)thread, prio, name);
+ }
+ 
+ void sys_trace_k_thread_priority_set(struct k_thread *thread)
+@@ -1325,6 +1344,18 @@ void sys_trace_net_tx_time(struct net_pkt *pkt, uint32_t end_time)
+ 			    (uint32_t)net_pkt_priority(pkt), (uint32_t)tc, (uint32_t)duration_us);
+ }
+ 
++void sys_trace_named_event_ext(const char *name, uint32_t arg0, uint32_t arg1,
++			       uint32_t arg2, uint32_t arg3)
++{
++	ctf_named_event_ext_string_t ctf_name = {""};
++
++	strncpy(ctf_name.buf, name, sizeof(ctf_name.buf));
++	/* Make sure buffer is NULL terminated */
++	ctf_name.buf[sizeof(ctf_name.buf) - 1] = '\0';
++
++	ctf_named_event_ext(ctf_name, arg0, arg1, arg2, arg3);
++}
++
+ void sys_trace_named_event(const char *name, uint32_t arg0, uint32_t arg1)
+ {
+ 	ctf_bounded_string_t ctf_name = {""};
+diff --git a/subsys/tracing/ctf/ctf_top.h b/subsys/tracing/ctf/ctf_top.h
+index 325bd711b01..b357c610eb8 100644
+--- a/subsys/tracing/ctf/ctf_top.h
++++ b/subsys/tracing/ctf/ctf_top.h
+@@ -74,6 +74,7 @@
+ #define CTF_LITERAL(type, value) ((type) { (type)(value) })
+ 
+ typedef enum {
++	CTF_EVENT_NAMED_EVENT_EXT = 0x0F,
+ 	CTF_EVENT_THREAD_SWITCHED_OUT = 0x10,
+ 	CTF_EVENT_THREAD_SWITCHED_IN = 0x11,
+ 	CTF_EVENT_THREAD_PRIORITY_SET = 0x12,
+@@ -342,14 +343,22 @@ typedef struct {
+ 	char buf[CTF_MAX_STRING_LEN];
+ } ctf_bounded_string_t;
+ 
+-static inline void ctf_top_thread_switched_out(uint32_t thread_id, ctf_bounded_string_t name)
++typedef struct {
++	char buf[60];
++} ctf_named_event_ext_string_t;
++
++static inline void ctf_top_thread_switched_out(uint32_t cpu_id, uint32_t thread_id,
++					       int8_t prio, ctf_bounded_string_t name)
+ {
+-	CTF_EVENT(CTF_LITERAL(uint8_t, CTF_EVENT_THREAD_SWITCHED_OUT), thread_id, name);
++	CTF_EVENT(CTF_LITERAL(uint8_t, CTF_EVENT_THREAD_SWITCHED_OUT), cpu_id,
++		  thread_id, prio, name);
+ }
+ 
+-static inline void ctf_top_thread_switched_in(uint32_t thread_id, ctf_bounded_string_t name)
++static inline void ctf_top_thread_switched_in(uint32_t cpu_id, uint32_t thread_id,
++					      int8_t prio, ctf_bounded_string_t name)
+ {
+-	CTF_EVENT(CTF_LITERAL(uint8_t, CTF_EVENT_THREAD_SWITCHED_IN), thread_id, name);
++	CTF_EVENT(CTF_LITERAL(uint8_t, CTF_EVENT_THREAD_SWITCHED_IN), cpu_id,
++		  thread_id, prio, name);
+ }
+ 
+ static inline void ctf_top_thread_priority_set(uint32_t thread_id, int8_t prio,
+@@ -1370,6 +1379,13 @@ static inline void ctf_top_net_tx_time(int32_t if_index, uint32_t iface, uint32_
+ 		  duration);
+ }
+ 
++static inline void ctf_named_event_ext(ctf_named_event_ext_string_t name, uint32_t arg0,
++				       uint32_t arg1, uint32_t arg2, uint32_t arg3)
++{
++	CTF_EVENT(CTF_LITERAL(uint8_t, CTF_EVENT_NAMED_EVENT_EXT), name, arg0, arg1, arg2,
++		  arg3);
++}
++
+ static inline void ctf_named_event(ctf_bounded_string_t name, uint32_t arg0, uint32_t arg1)
+ {
+ 	CTF_EVENT(CTF_LITERAL(uint8_t, CTF_EVENT_NAMED_EVENT), name, arg0, arg1);
+diff --git a/subsys/tracing/ctf/tracing_ctf.h b/subsys/tracing/ctf/tracing_ctf.h
+index c6610d0aed1..69711eac52d 100644
+--- a/subsys/tracing/ctf/tracing_ctf.h
++++ b/subsys/tracing/ctf/tracing_ctf.h
+@@ -757,6 +757,8 @@ void sys_trace_net_rx_time(struct net_pkt *pkt, uint32_t end_time);
+ void sys_trace_net_tx_time(struct net_pkt *pkt, uint32_t end_time);
+ 
+ void sys_trace_named_event(const char *name, uint32_t arg0, uint32_t arg1);
++void sys_trace_named_event_ext(const char *name, uint32_t arg0, uint32_t arg1,
++			       uint32_t arg2, uint32_t arg3);
+ 
+ /* GPIO */
+ struct gpio_callback;
+diff --git a/subsys/tracing/ctf/tsdl/metadata b/subsys/tracing/ctf/tsdl/metadata
+index ca55f1c30df..2ed4316242b 100644
+--- a/subsys/tracing/ctf/tsdl/metadata
++++ b/subsys/tracing/ctf/tsdl/metadata
+@@ -26,7 +26,9 @@ event {
+ 	name = thread_switched_out;
+ 	id = 0x10;
+ 	fields := struct {
++		uint32_t cpu_id;
+ 		uint32_t thread_id;
++		int8_t prio;
+ 		ctf_bounded_string_t name[20];
+ 	};
+ };
+@@ -35,7 +37,9 @@ event {
+ 	name = thread_switched_in;
+ 	id = 0x11;
+ 	fields := struct {
++		uint32_t cpu_id;
+ 		uint32_t thread_id;
++		int8_t prio;
+ 		ctf_bounded_string_t name[20];
+ 	};
+ };
+@@ -797,6 +801,18 @@ event {
+ 	};
+ };
+ 
++event {
++	name = named_event_ext;
++	id = 0x0F;
++	fields := struct {
++		ctf_bounded_string_t name[60];
++		uint32_t val0;
++		uint32_t val1;
++		uint32_t val2;
++		uint32_t val3;
++	};
++};
++
+ event {
+ 	name = named_event;
+ 	id = 0x62;

@@ -1,0 +1,13 @@
+# =============================================================================
+# dummy_sensor/Kconfig
+# =============================================================================
+
+config DUMMY_SENSOR_ENABLED
+	bool "Enable dummy sensor module (sensor hub simulation)"
+	default n
+	depends on DUMMY_APPS_ENABLED
+	help
+	  Simulates a sensor hub with two threads:
+	    sns_poll: 10Hz polling, 3x64B slab sensor data, ~2% CPU (lightest)
+	    sns_proc: 10Hz processing, 128B heap processed data, ~5% CPU
+	  Stack sizes: sns_poll=512B, sns_proc=1152B (unique per design).

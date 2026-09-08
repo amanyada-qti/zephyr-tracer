@@ -1,0 +1,24 @@
+# =============================================================================
+# dummy_apps/Kconfig
+# Top-level Kconfig for dummy real-life scenario modules (DEMO ONLY)
+# Delete dummy_apps/ directory after demo.
+# =============================================================================
+
+config DUMMY_APPS_ENABLED
+	bool "Enable dummy real-life scenario modules (demo only)"
+	default n
+	help
+	  Enables a set of dummy modules that simulate real-life Zephyr scenarios:
+	  camera pipeline, audio codec, network stack, display renderer, and sensor hub.
+	  Each module auto-starts via SYS_INIT and is passively monitored by zTracer probe.
+	  FOR DEMO PURPOSES ONLY — delete dummy_apps/ after demo.
+
+if DUMMY_APPS_ENABLED
+
+rsource "dummy_camera/Kconfig"
+rsource "dummy_audio/Kconfig"
+rsource "dummy_network/Kconfig"
+rsource "dummy_display/Kconfig"
+rsource "dummy_sensor/Kconfig"
+
+endif # DUMMY_APPS_ENABLED

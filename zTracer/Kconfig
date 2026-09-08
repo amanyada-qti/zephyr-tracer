@@ -1,0 +1,32 @@
+# =============================================================================
+# tracing_demo/Kconfig
+#
+# This file is used as KCONFIG_ROOT by the Zephyr build system because it
+# exists at APPLICATION_SOURCE_DIR/Kconfig (see cmake/modules/kconfig.cmake):
+#
+#   elseif(EXISTS ${APPLICATION_SOURCE_DIR}/Kconfig)
+#     set(KCONFIG_ROOT ${APPLICATION_SOURCE_DIR}/Kconfig)
+#
+# As KCONFIG_ROOT, this file REPLACES $ZEPHYR_BASE/Kconfig entirely.
+# Therefore it MUST source the Zephyr Kconfig tree first via:
+#   source "Kconfig.zephyr"
+#
+# The 'source' directive uses srctree=${ZEPHYR_BASE} as its base path,
+# so "Kconfig.zephyr" resolves to $ZEPHYR_BASE/Kconfig.zephyr.
+#
+# The 'rsource' directive uses paths relative to THIS file's directory,
+# so rsource "src/..." resolves to tracing_demo/src/...
+# =============================================================================
+
+mainmenu "Zephyr Kernel Configuration"
+
+# Source the complete Zephyr Kconfig tree (all Zephyr symbols defined here)
+source "Kconfig.zephyr"
+
+# Source application module Kconfigs (relative to this file's directory)
+rsource "ztracer_probe/Kconfig"
+
+# Dummy real-life scenario modules (outside zTracer/ — demo only, delete after demo)
+# rsource is relative to THIS file's directory (zTracer/), so ../dummy_apps resolves
+# to zephyr_workspace/dummy_apps/ — no environment variable needed.
+rsource "../dummy_apps/Kconfig"

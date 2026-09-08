@@ -1,0 +1,13 @@
+# =============================================================================
+# dummy_network/Kconfig
+# =============================================================================
+
+config DUMMY_NETWORK_ENABLED
+	bool "Enable dummy network module (packet stack simulation)"
+	default n
+	depends on DUMMY_APPS_ENABLED
+	help
+	  Simulates a network packet stack with two threads:
+	    net_rx: bursty RX, 4x256B slab packet pool, ~5% CPU
+	    net_tx: periodic TX, 512B heap TX buffer, ~3% CPU
+	  Stack sizes: net_rx=1024B, net_tx=768B (unique per design).

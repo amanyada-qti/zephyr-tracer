@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+
+if(CONFIG_ZTRACER_PROBE_MOD_ENABLED)
+    target_sources(app PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ztracer_probe_mod.c
+    )
+    target_include_directories(app PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+endif()
+
+# ── Per-thread heap tracking via linker --wrap ───────────────────────────────
+# Intercepts k_malloc / k_free / k_realloc at link time.
+# Zero Zephyr source changes required.
+#
+# Coverage:
+#   k_malloc        → __wrap_k_malloc  (direct)
+#   k_free          → __wrap_k_free    (direct)
+#   k_calloc        → calls k_malloc internally → __wrap_k_malloc fires
+#   k_realloc(NULL,size) → calls k_malloc internally → __wrap_k_malloc fires
+#   k_realloc(ptr,0)    → calls k_free  internally → __wrap_k_free  fires
+#   k_realloc(ptr,size) → calls sys_heap_realloc directly → __wrap_k_realloc
+#
+# IMPORTANT: target_link_options(app PRIVATE ...) does NOT reach the final
+# link step in Zephyr. The 'app' target produces libapp.a (a static archive).
+# The final ELF is linked by the 'zephyr' target. Linker flags on 'app PRIVATE'
+# are silently dropped at final link time.
+# zephyr_ld_options() is the correct Zephyr CMake API — it adds flags directly
+# to the final linker invocation (zephyr/CMakeLists.txt target_link_options).
+if(CONFIG_FRAME_POINTER)
+    zephyr_ld_options(
+        -Wl,--wrap=k_malloc
+        -Wl,--wrap=k_free
+        -Wl,--wrap=k_realloc
+    )
+endif()

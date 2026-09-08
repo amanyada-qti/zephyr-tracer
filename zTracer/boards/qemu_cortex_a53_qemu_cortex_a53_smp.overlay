@@ -1,0 +1,16 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * @file qemu_cortex_a53_qemu_cortex_a53_smp.overlay
+ * @brief Device tree overlay for QEMU Cortex-A53
+ *
+ * Configures uart0 as the CTF tracing UART backend.
+ * The base DTS already defines uart0, so we only need to assign it 
+ * to the zephyr,tracing-uart chosen node here.
+ */
+
+/ {
+	chosen {
+		zephyr,tracing-uart = &uart0;
+	};
+};

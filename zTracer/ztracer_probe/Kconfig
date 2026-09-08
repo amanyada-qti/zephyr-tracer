@@ -1,0 +1,70 @@
+# =============================================================================
+# Kconfig - zTracer Probe Module
+# =============================================================================
+
+config ZTRACER_PROBE_MOD_ENABLED
+	bool "Enable zTracer Probe Module"
+	default y
+	depends on TRACING
+	help
+	  Enables the zTracer passive monitoring probe.
+	  The probe auto-starts via SYS_INIT and discovers all threads dynamically.
+	  Emits CTF named events prefixed with "perf_".
+
+if ZTRACER_PROBE_MOD_ENABLED
+
+config ZTRACER_PROBE_MOD_PERIOD_MS
+	int "Sampling period in ms"
+	default 2000
+	range 500 60000
+	help
+	  How often system load is measured and emitted as a named event.
+	  The period is divided into SAMPLER_ITERS sub-windows for averaging.
+
+config ZTRACER_PROBE_MOD_WARMUP_MS
+	int "Warmup period before first sample in ms"
+	default 500
+	range 0 10000
+	help
+	  Time to wait after start before collecting the first sample.
+	  Allows the system to reach steady-state operation.
+
+config ZTRACER_PROBE_MOD_SAMPLER_ITERS
+	int "Load sampler sub-iterations per period"
+	default 4
+	range 1 16
+	help
+	  Number of equal sub-windows within each period. System load is
+	  measured in each sub-window and averaged. Higher values give
+	  smoother readings.
+
+config ZTRACER_PROBE_MOD_STACK_SIZE
+	int "Monitor thread stack size in bytes"
+	default 2048
+	range 1024 4096
+
+config ZTRACER_PROBE_MOD_PRIO
+	int "Monitor thread priority"
+	default 3
+	range 0 14
+	help
+	  Thread priority for the monitoring background thread.
+
+config ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO
+	int "CPU load monitor thread priority"
+	default 10
+	range 0 14
+	help
+	  Priority of the CPU load monitor thread.
+	  Recommended to keep numerically larger than application thread priority
+	  so it does not interfere with the workload being measured.
+
+config ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS
+	int "CPU load sampling interval in ms"
+	default 1000
+	range 100 10000
+	help
+	  Sampling interval for the CPU load monitor thread.
+	  Uses cpu_load_metric_get(cpu_id) which is delta-based.
+
+endif # ZTRACER_PROBE_MOD_ENABLED

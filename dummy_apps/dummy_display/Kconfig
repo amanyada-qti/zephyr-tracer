@@ -1,0 +1,13 @@
+# =============================================================================
+# dummy_display/Kconfig
+# =============================================================================
+
+config DUMMY_DISPLAY_ENABLED
+	bool "Enable dummy display module (frame renderer simulation)"
+	default n
+	depends on DUMMY_APPS_ENABLED
+	help
+	  Simulates a display frame renderer with one thread:
+	    disp_render: 30fps rendering, 2KB heap framebuffer, ~36% CPU
+	  Stack size: disp_render=2560B (unique per design).
+	  Most CPU-hungry and largest single heap allocation of all modules.
