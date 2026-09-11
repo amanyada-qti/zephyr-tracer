@@ -41,7 +41,8 @@ utilization across the entire Zephyr RTOS trace. It is a full port of the legacy
 └──────────────────────────────────────────────────────┘
 ```
 
-> *[Screenshot: Full Memory Dashboard showing all 4 quadrants and the System Overview panel]*
+<img width="1916" height="1028" alt="image" src="https://github.com/user-attachments/assets/9cea4226-e90d-4a6e-9d95-f56be2803c1f" />
+
 
 **Source file:** `core/presentation/screens/components/memory_dashboard.py`
 
@@ -84,11 +85,12 @@ MainWindow
 
 ### 3.1 Purpose
 
-Tracks the stack high-watermark (HWM) for each thread over time. Enables identification
+Tracks the stack runtime usage for each thread over time. Enables identification
 of threads approaching their allocated stack size, which can cause stack overflow and
 silent memory corruption.
 
-> *[Screenshot: Quadrant A showing per-thread stack HWM lines over time, with one thread approaching its allocated size]*
+<img width="959" height="316" alt="image" src="https://github.com/user-attachments/assets/643de624-2690-458b-8544-1ae97ba12e1a" />
+
 
 ### 3.2 Data Sources
 
@@ -159,7 +161,8 @@ Limits the chart to the N threads with the highest peak stack usage.
 Tracks the outstanding heap allocation bytes per thread over time. Enables identification
 of threads that are growing their heap footprint without freeing memory (potential leaks).
 
-> *[Screenshot: Quadrant B showing per-thread heap outstanding bytes, with one thread's line rising monotonically]*
+<img width="928" height="328" alt="image" src="https://github.com/user-attachments/assets/775209e2-03cd-43fa-ae09-2c8d7ea75c40" />
+
 
 ### 4.2 Data Sources
 
@@ -234,7 +237,8 @@ Tracks the Zephyr kernel slab allocator utilization. Slabs are fixed-size memory
 used for kernel objects (semaphores, mutexes, message queues, etc.). Exhaustion causes
 allocation failures.
 
-> *[Screenshot: Quadrant C showing slab used/free/max blocks over time, with used approaching max]*
+<img width="956" height="310" alt="image" src="https://github.com/user-attachments/assets/f7464fb8-cf8b-4219-aed7-c6acbb39e6f6" />
+
 
 ### 5.2 Data Sources
 
@@ -287,7 +291,8 @@ This is a display-only constant used for approximate byte conversion in tooltips
 Tracks the combined dynamic memory utilization (Heap + Slab) as a percentage of total
 physical RAM. Provides a single high-level view of overall memory pressure.
 
-> *[Screenshot: Quadrant D showing dynamic used vs available as percentage of physical RAM]*
+<img width="938" height="330" alt="image" src="https://github.com/user-attachments/assets/2ccf2985-7140-478a-a133-a35c9742d550" />
+
 
 ### 6.2 Data Sources
 
@@ -351,7 +356,8 @@ independently.
 A scrollable panel at the bottom of the Memory Dashboard that displays high-density
 system-level memory metrics in bright, readable text.
 
-> *[Screenshot: System Overview panel showing physical RAM, ROM, MMU, guard bands, and demand paging metrics]*
+<img width="707" height="271" alt="image" src="https://github.com/user-attachments/assets/a4880bd5-a254-4998-97bc-4b4e748531fb" />
+
 
 ### 7.2 Metrics Displayed
 
