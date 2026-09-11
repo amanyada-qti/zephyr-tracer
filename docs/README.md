@@ -2,10 +2,6 @@
 
 # zTracer Documentation
 
-> **Audience:** Engineers onboarding to zTracer, contributors, and maintainers.
-> This documentation set covers the full system — from motivation and architecture to
-> dashboard internals and developer workflow.
-
 ---
 
 ## Document Index
@@ -31,6 +27,7 @@ west build -b qemu_cortex_a53/qemu_cortex_a53/smp -p always . -- -DQEMU_PTY=y
 west build -t run
 
 # 2. Capture trace (Terminal 2)
+rm -rf ctf/ && mkdir -p ctf/ && cp ../zephyr/subsys/tracing/ctf/tsdl/metadata  ctf/ && stty -F /dev/pts/XX raw -echo && cat /dev/pts/XX > ctf/channel0_0
 babeltrace2 ctf/ > trace.txt
 
 # 3. Launch visualizer
@@ -43,7 +40,7 @@ python ztracer_visualizer/post_process/main.py trace.txt
 
 | Component | Requirement |
 |-----------|-------------|
-| Host OS | Linux (Ubuntu 20.04+) |
+| Host OS | Linux (Ubuntu 24.04+) |
 | Zephyr | v4.3.0+ |
 | Zephyr SDK | v0.17.4 |
 | Python | 3.10+ |
