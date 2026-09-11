@@ -426,7 +426,7 @@ stale-width bugs.
 
 
 ### 8.2 Details Panel
-<img width="1631" height="286" alt="image" src="https://github.com/user-attachments/assets/28edba95-f98e-49d6-a6c5-6ace13bbbb89" />
+<img width="280" height="589" alt="image" src="https://github.com/user-attachments/assets/2caf4de1-53a3-4ad9-afdf-57e8fb2caebd" />
 
 **Source file:** `core/presentation/screens/components/details_panel.py`
 
@@ -465,7 +465,7 @@ TimelineViewModel.viewport_changed → all _SectionView instances
 ---
 
 ## 9. Event Table
-<img width="280" height="589" alt="image" src="https://github.com/user-attachments/assets/2caf4de1-53a3-4ad9-afdf-57e8fb2caebd" />
+<img width="1631" height="286" alt="image" src="https://github.com/user-attachments/assets/28edba95-f98e-49d6-a6c5-6ace13bbbb89" />
 
 **Source file:** `core/presentation/screens/components/events_grid.py`
 
