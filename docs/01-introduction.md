@@ -60,51 +60,9 @@ kernel internals**:
 
 ---
 
-## 1.2 Competitive Positioning
+## 1.2 zTracer Features
 
-The following table compares zTracer against the most commonly used RTOS profiling and
-tracing tools in the embedded industry.
-
-| Feature | **zTracer** | Percepio Tracealyzer | SEGGER SystemView | Eclipse TraceCompass | Perfetto |
-|---------|-------------|---------------------|-------------------|---------------------|---------|
-| **Target RTOS** | Zephyr (native) | FreeRTOS, Zephyr, others | FreeRTOS, embOS, Zephyr | Linux, LTTng | Android, Linux |
-| **Zephyr-native integration** | ✅ Uses Zephyr CTF subsystem | ⚠️ Requires Percepio shim layer | ⚠️ Requires SEGGER RTT + shim | ❌ Linux only | ❌ Android/Linux only |
-| **Zero application code changes** | ✅ Background service | ❌ Requires `vTraceEnable()` in app | ❌ Requires `SEGGER_SYSVIEW_Start()` | ✅ Kernel-level | ✅ Kernel-level |
-| **SMP multi-core support** | ✅ All cores simultaneously | ⚠️ Limited SMP support | ⚠️ Limited SMP support | ✅ Full SMP | ✅ Full SMP |
-| **Per-thread heap tracking** | ✅ With call-stack attribution | ⚠️ Aggregate only | ❌ Not available | ❌ Not available | ⚠️ Limited |
-| **Memory slab monitoring** | ✅ Zephyr slab allocator | ❌ Not Zephyr-specific | ❌ Not Zephyr-specific | ❌ Not available | ❌ Not available |
-| **Stack overflow detection** | ✅ HWM tracking per thread | ✅ Available | ✅ Available | ❌ Not available | ❌ Not available |
-| **CPU flamegraph** | ✅ Call-stack sampling | ❌ Not available | ❌ Not available | ✅ Available | ✅ Available |
-| **Allocation flamegraph** | ✅ Per-allocation call path | ⚠️ Limited | ❌ Not available | ❌ Not available | ⚠️ Limited |
-| **Live streaming mode** | ✅ Real-time dashboard | ✅ Available | ✅ Available | ❌ Post-process only | ❌ Post-process only |
-| **Open source** | ✅ Apache-2.0 | ❌ Commercial | ❌ Commercial | ✅ EPL-2.0 | ✅ Apache-2.0 |
-| **No hardware probe required** | ✅ UART/PTY only | ⚠️ J-Link recommended | ⚠️ J-Link required | ✅ Software only | ✅ Software only |
-| **Qualcomm SoC support** | ✅ Cortex-A53 SMP | ⚠️ Generic ARM | ⚠️ Generic ARM | ⚠️ Generic | ⚠️ Generic |
-
-### 1.2.1 Key Differentiators
-
-**vs. Percepio Tracealyzer:**
-Tracealyzer is a mature commercial tool with broad RTOS support. However, it requires
-application-level initialization code (`vTraceEnable()`), uses a proprietary streaming
-format, and its Zephyr support is provided through a compatibility shim rather than native
-integration. zTracer uses Zephyr's own CTF subsystem and requires zero application changes.
-
-**vs. SEGGER SystemView:**
-SystemView is tightly coupled to SEGGER's J-Link hardware probe and RTT (Real-Time Transfer)
-protocol. It provides excellent real-time visualization but requires SEGGER hardware and
-application-level initialization. zTracer works over standard UART/PTY with no special
-hardware.
-
-**vs. Eclipse TraceCompass:**
-TraceCompass is a powerful open-source analysis framework for Linux LTTng traces. It has no
-native Zephyr support and cannot capture Zephyr-specific events (slabs, guard bands, XIP,
-Zephyr thread priorities). zTracer is purpose-built for Zephyr's event model.
-
----
-
-## 1.3 zTracer Features
-
-### 1.3.1 Firmware Probe Features
+### 1.2.1 Firmware Probe Features
 
 | Feature | Description | Kconfig Option |
 |---------|-------------|----------------|
@@ -124,7 +82,7 @@ Zephyr thread priorities). zTracer is purpose-built for Zephyr's event model.
 | **Demand paging** | Page fault count and free page frames | `perf_page_faults/frames` events |
 | **ISR tracking** | Interrupt service routine enter/exit events | `isr_enter/exit` events |
 
-### 1.3.2 Visualizer Features
+### 1.2.2 Visualizer Features
 
 | Feature | Dashboard | Description |
 |---------|-----------|-------------|
@@ -151,7 +109,7 @@ Zephyr thread priorities). zTracer is purpose-built for Zephyr's event model.
 
 ---
 
-## 1.4 What zTracer Offers — Use Cases
+## 1.3 What zTracer Offers — Use Cases
 
 The following use cases describe how zTracer's dashboards help engineers diagnose real
 embedded system problems. Each use case references the dashboard section where the analysis
