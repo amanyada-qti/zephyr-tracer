@@ -367,8 +367,6 @@ COLOR_BLOCKED = '#58a6ff'   # Blue
 COLOR_TRACK   = '#1a1e26'   # Empty track background (Overview Mode)
 ```
 
-> *[Screenshot: Thread State Timeline in Detail Mode showing RUNNING (green), READY (yellow-green), and BLOCKED (blue) blocks]*
-
 ### 7.4 Level of Detail (LOD)
 
 | Mode | Condition | Rendering |
@@ -418,6 +416,7 @@ stale-width bugs.
 ## 8. Side Panels
 
 ### 8.1 Thread Legend
+<img width="301" height="491" alt="image" src="https://github.com/user-attachments/assets/30ced25d-e8e8-45b9-a4ad-33a032baf331" />
 
 **Source file:** `core/presentation/screens/components/thread_legend.py`
 
@@ -425,9 +424,9 @@ stale-width bugs.
 - Colors are computed via `thread_color(thread_idx)` — identical to the CPU lane colors.
 - Clicking a thread in the legend highlights its segments in the CPU Cores section.
 
-<img width="288" height="573" alt="image" src="https://github.com/user-attachments/assets/b94a7ec5-dda7-4e6c-a1aa-643b42ed4d0d" />
 
 ### 8.2 Details Panel
+<img width="1631" height="286" alt="image" src="https://github.com/user-attachments/assets/28edba95-f98e-49d6-a6c5-6ace13bbbb89" />
 
 **Source file:** `core/presentation/screens/components/details_panel.py`
 
@@ -449,8 +448,6 @@ Displays contextual information for the currently selected timeline segment:
 **Trace metadata:**
 - Total duration, total events, thread count
 
-<img width="1616" height="280" alt="image" src="https://github.com/user-attachments/assets/39e447a1-dfdc-4d6c-90d6-527dd4ccd41a" />
-
 
 ### 8.3 Signal Wiring
 
@@ -468,6 +465,7 @@ TimelineViewModel.viewport_changed → all _SectionView instances
 ---
 
 ## 9. Event Table
+<img width="280" height="589" alt="image" src="https://github.com/user-attachments/assets/2caf4de1-53a3-4ad9-afdf-57e8fb2caebd" />
 
 **Source file:** `core/presentation/screens/components/events_grid.py`
 
@@ -495,7 +493,6 @@ that event's timestamp.
 
 > **Note:** The Events Grid is disabled in Live Streaming Mode to avoid per-tick table
 > overhead.
-![Uploading image.png…]()
 
 
 ---
