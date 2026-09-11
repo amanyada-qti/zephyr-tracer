@@ -76,6 +76,8 @@ Y coordinates exist.
 ---
 
 ## 3. CPU Core Lanes
+<img width="1621" height="195" alt="image" src="https://github.com/user-attachments/assets/ebbdb076-8c57-4166-a0cd-8090baf48cf7" />
+
 
 ### 3.1 Data Model
 
@@ -190,6 +192,8 @@ The number of CPU cores is controlled by two constants that must be kept in sync
 ---
 
 ## 4. CPU Load Section
+<img width="1624" height="191" alt="image" src="https://github.com/user-attachments/assets/05c023bf-03be-4269-845d-ba3bb8e92f97" />
+
 
 ### 4.1 Data Source
 
@@ -265,6 +269,8 @@ correct height allocation (`_FREQ_H_SU = 0.7` scene-units). No parsing logic for
 ---
 
 ## 6. Range Selection
+<img width="1622" height="264" alt="image" src="https://github.com/user-attachments/assets/8cdfc780-779e-4410-8e6c-ede36607feda" />
+
 
 ### 6.1 Selection Model
 
@@ -323,6 +329,7 @@ _PREV_LINE_ALPHA = 80           # preview line alpha
 ---
 
 ## 7. Thread State Timeline
+<img width="1625" height="318" alt="image" src="https://github.com/user-attachments/assets/9a215b5d-a65c-494b-9e66-69ccb5b7f029" />
 
 ### 7.1 Layout
 
@@ -418,7 +425,7 @@ stale-width bugs.
 - Colors are computed via `thread_color(thread_idx)` — identical to the CPU lane colors.
 - Clicking a thread in the legend highlights its segments in the CPU Cores section.
 
-> *[Screenshot: Thread Legend panel showing color swatches and thread names]*
+<img width="288" height="573" alt="image" src="https://github.com/user-attachments/assets/b94a7ec5-dda7-4e6c-a1aa-643b42ed4d0d" />
 
 ### 8.2 Details Panel
 
@@ -442,7 +449,8 @@ Displays contextual information for the currently selected timeline segment:
 **Trace metadata:**
 - Total duration, total events, thread count
 
-> *[Screenshot: Details Panel showing thread-level and system-wide metrics for a selected segment]*
+<img width="1616" height="280" alt="image" src="https://github.com/user-attachments/assets/39e447a1-dfdc-4d6c-90d6-527dd4ccd41a" />
+
 
 ### 8.3 Signal Wiring
 
@@ -487,6 +495,8 @@ that event's timestamp.
 
 > **Note:** The Events Grid is disabled in Live Streaming Mode to avoid per-tick table
 > overhead.
+![Uploading image.png…]()
+
 
 ---
 
@@ -619,22 +629,7 @@ Prevents zooming in beyond 100 µs, which would cause rendering artifacts.
 
 ## 14. Troubleshooting
 
-### 14.1 CPU 2 Lane is Empty
-
-**Symptom:** CPU 2 lane is visible but shows no thread blocks.
-
-**Cause 1:** The trace has very few CPU 2 events (e.g., only 6 events in the first 30ms of
-a 36-second trace). At the default full-trace zoom level, these segments are sub-pixel and
-invisible.
-
-**Fix:** Zoom in to the first 30ms of the trace to see the CPU 2 segments.
-
-**Cause 2:** `NUM_CPUS` was set to 2 before the fix. CPU 2 events were being routed to
-CPUs 0 and 1.
-
-**Fix:** Ensure `NUM_CPUS = 3` in both `dark_theme.py` and `strategies.py`.
-
-### 14.2 Thread Names Show as "Thread N"
+### 14.1 Thread Names Show as "Thread N"
 
 **Symptom:** Thread blocks in the CPU Core Lanes show generic names like `Thread 5`.
 
@@ -647,7 +642,7 @@ git -C $ZEPHYR_BASE apply zTracer/zephyr_patches/ztracer_ctf_changes.patch
 west build -p always
 ```
 
-### 14.3 Thread State Timeline Shows No Blocks
+### 14.2 Thread State Timeline Shows No Blocks
 
 **Symptom:** Thread State Timeline lanes are empty even in Detail Mode.
 
@@ -657,7 +652,7 @@ west build -p always
 **Fix:** Check the application log for errors from `ThreadStateWorker`. Ensure the trace
 file contains `thread_switched_in/out` and `thread_sched_ready` events.
 
-### 14.4 Range Selection Does Not Work
+### 14.3 Range Selection Does Not Work
 
 **Symptom:** Clicking on the timeline does not start a range selection.
 
@@ -665,7 +660,7 @@ file contains `thread_switched_in/out` and `thread_sched_ready` events.
 
 **Fix:** Click the "Flag Mode" button in the toolbar to deactivate it.
 
-### 14.5 CPU Load Section Shows No Curves
+### 14.4 CPU Load Section Shows No Curves
 
 **Symptom:** The CPU Load section is empty.
 
