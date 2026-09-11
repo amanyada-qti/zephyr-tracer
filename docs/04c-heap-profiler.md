@@ -27,8 +27,6 @@ The Heap Profiler is a three-tab advanced debugging window that provides:
 - **Tab 2 — Allocation Flamegraph:** Call-path tree weighted by bytes allocated.
 - **Tab 3 — Thread Profiling / CPU Flamegraph:** Hot functions and CPU execution flamegraph.
 
-> *[Screenshot: Heap Profiler window showing the three tabs]*
-
 **Source file:** `core/presentation/screens/components/heap_profiler.py` (1874 lines)
 
 **Key improvement over legacy:** Asynchronous symbol resolution via `SymbolResolverWorker`
@@ -169,9 +167,10 @@ def alloc_callstacks(self) -> dict:
     # {seq: {'ts': float, 'tid': int, 'size': int, 'frames': [pc0, pc1, ...]}}
 ```
 
-> *[Screenshot: Tab 1 showing the Heap Allocations table with thread filter, size filter, and leaked-only filter]*
 
 ### 4.2 Heap Allocation Table
+
+<img width="1095" height="852" alt="image" src="https://github.com/user-attachments/assets/5fe6599e-d3a1-4338-9375-f2b3fe49f209" />
 
 **Model:** `_AllocTableModel(QAbstractTableModel)`
 
@@ -193,6 +192,9 @@ def alloc_callstacks(self) -> dict:
 
 ### 4.3 Call Stack Panel
 
+<img width="781" height="833" alt="image" src="https://github.com/user-attachments/assets/bc7b74f5-c3bd-4d73-a1e3-d780efee45f3" />
+
+
 A `QTextEdit` (read-only) that displays the full resolved call stack for the selected
 allocation:
 
@@ -205,6 +207,8 @@ Frame N: <thread entry point>
 ```
 
 ### 4.4 Leak Report
+
+<img width="785" height="665" alt="image" src="https://github.com/user-attachments/assets/c36b0c0e-05df-4d0f-812a-400405dd182f" />
 
 A `QTextEdit` (read-only) that displays a summary of all leaked allocations.
 
@@ -225,13 +229,13 @@ Top leaked call paths (by bytes):
 2. For each `AllocRecord`, set `leaked = True` if its `seq` is not in the freed set.
 3. Group leaked records by `Frame 0` PC for ranking.
 
-> *[Screenshot: Leak Report panel showing ranked leaked call paths with byte counts]*
-
 ---
 
 ## 5. Tab 2 — Allocation Flamegraph
 
 ### 5.1 Flamegraph Node Model
+<img width="1893" height="468" alt="image" src="https://github.com/user-attachments/assets/dba88e65-92af-4c83-83b3-b60a2ffaba55" />
+
 
 ```python
 class _FlameNode:
@@ -258,6 +262,8 @@ Frames are stored in **reversed order** so the outermost caller is closest to th
 and the allocation site is the leaf.
 
 ### 5.2 Call-Path Tree Construction
+
+<img width="1900" height="290" alt="image" src="https://github.com/user-attachments/assets/651bc499-f5b7-4ddc-8303-a836677bab89" />
 
 ```python
 def _build_flame_tree(records: List[AllocRecord],
@@ -324,8 +330,6 @@ rh = max(16, ch // n_rows)   # Minimum 16 px per row
 py = self._PT + ch - (depth + 1) * rh
 ```
 
-> *[Screenshot: Allocation Flamegraph showing call-path tree with widest node at top representing the largest allocation site]*
-
 ### 5.5 Interaction — Zoom and Selection
 
 | Interaction | Action |
@@ -380,6 +384,8 @@ does not represent an active configuration check.
 ## 6. Tab 3 — Thread Profiling and CPU Flamegraph
 
 ### 6.1 Hot Functions
+<img width="735" height="824" alt="image" src="https://github.com/user-attachments/assets/e21af29e-8521-471d-85ff-54346c03c47d" />
+
 
 **Purpose:** Identify the functions where the CPU spends the most time, based on periodic
 call-stack sampling.
@@ -410,9 +416,9 @@ pcs = [pc for _, tidx, depth, pc in events if pc != 0 and depth == 0]
 return Counter(pcs).most_common(top_n)
 ```
 
-> *[Screenshot: Hot Functions table showing top functions by exclusive CPU time percentage]*
-
 ### 6.2 CPU Flamegraph Construction
+<img width="1098" height="719" alt="image" src="https://github.com/user-attachments/assets/2cede17f-1250-4120-b657-d14a3379b1d1" />
+
 
 ```python
 def _build_cpu_flame_tree(td: TraceData, thread_idx_filter: int,
@@ -454,8 +460,6 @@ val = 185 + (h % 70)        # 185–255 (bright)
 Samples : <count>  (<pct>% of CPU time)
 PC      : 0x<pc>
 ```
-
-> *[Screenshot: CPU Flamegraph showing call-stack tree with warm colors, widest node representing the hottest function]*
 
 ---
 
