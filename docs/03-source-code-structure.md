@@ -26,7 +26,6 @@
 ztracer/                        ← Workspace root (west workspace)
 ├── zTracer/                    ← zTracer firmware + visualizer
 ├── dummy_apps/                 ← Demo Zephyr applications
-├── docs/                       ← AI agent guidelines and task context
 ├── README.md                   ← Project README
 ├── CONTRIBUTING.md             ← Contribution guidelines
 ├── CODE-OF-CONDUCT.md          ← Code of conduct
@@ -37,7 +36,6 @@ ztracer/                        ← Workspace root (west workspace)
 |-----------|---------|-----------|---------|
 | `zTracer/` | All zTracer source code | zTracer team | ✅ Yes |
 | `dummy_apps/` | Demo Zephyr applications for testing | zTracer team | ✅ Yes |
-| `docs/` | AI agent guidelines | zTracer team | ✅ Yes |
 
 ---
 
