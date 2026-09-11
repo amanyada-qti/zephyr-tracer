@@ -108,7 +108,7 @@ Zephyr thread priorities). zTracer is purpose-built for Zephyr's event model.
 
 | Feature | Description | Kconfig Option |
 |---------|-------------|----------------|
-| **CPU load monitoring** | Per-core utilization percentage, sampled every 2 seconds | `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` |
+| **CPU load monitoring** | Per-core utilization percentage, sampled every 1 seconds | `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` |
 | **Thread scheduling** | Every context switch captured with CPU ID, thread ID, and priority | Enabled by CTF patch |
 | **Thread migration tracking** | Detects when a thread moves between CPU cores | `perf_migration` events |
 | **Per-thread stack HWM** | Stack high-watermark per thread, sampled periodically | `perf_thread_stack` events |
@@ -148,7 +148,6 @@ Zephyr thread priorities). zTracer is purpose-built for Zephyr's event model.
 | **Live Streaming Mode** | All | Real-time dashboard updated as trace data arrives |
 | **Post-Process Mode** | All | Offline analysis of captured `.txt` trace files |
 | **Symbol Resolution** | Heap Profiler | `addr2line` integration for function name resolution |
-| **Perfetto Export** | Utility | Convert trace to Perfetto JSON for Chrome tracing UI |
 
 ---
 
@@ -173,17 +172,11 @@ overloaded but cannot identify which thread is responsible.
 1. Open the **CPU Dashboard → CPU Load Section**.
 2. The load curves show per-core utilization over time. A sustained 100% load on all cores
    confirms CPU saturation.
-
-   > *[Screenshot: CPU Load section showing all cores at 100% during a latency spike window]*
-
 3. Use **Range Selection** to draw a box around the saturated window.
 4. The **Range Summary** panel shows:
    - Average load per core during the selected window.
    - Top 4 threads by execution time in the window.
    - Total context switches and migrations.
-
-   > *[Screenshot: Range Summary panel showing top threads and per-core load averages]*
-
 5. The dominant thread in the Top 4 list is the saturation source.
 6. Switch to the **Thread State Timeline** and zoom into that thread to see if it is
    continuously RUNNING (CPU-bound) or alternating RUNNING/READY (scheduling contention).
@@ -202,9 +195,6 @@ does not execute immediately.
 
 1. Open the **CPU Dashboard → Thread State Timeline**.
 2. Zoom in to the Detail Mode (< 100 ms window) around the deadline miss.
-
-   > *[Screenshot: Thread State Timeline in Detail Mode showing BLOCKED → READY → RUNNING transitions]*
-
 3. Find the affected thread. The READY state block (yellow-green) between the BLOCKED and
    RUNNING states represents the **scheduling latency** — the time the thread was runnable
    but not yet scheduled.
@@ -219,15 +209,12 @@ the delay is caused by a higher-priority thread holding the CPU or by scheduling
 
 ### Use Case 3: SMP Load Imbalance Detection
 
-**Problem:** The system has 3 CPU cores but performance is not scaling as expected.
+**Problem:** The system has 2 CPU cores but performance is not scaling as expected.
 
 **How zTracer helps:**
 
 1. Open the **CPU Dashboard → CPU Core Lanes**.
-2. Observe the thread distribution across CPU 0, CPU 1, and CPU 2.
-
-   > *[Screenshot: CPU Core Lanes showing CPU 0 densely packed while CPU 2 is mostly idle]*
-
+2. Observe the thread distribution across CPU 0, CPU 1.
 3. If one core is densely packed with thread blocks while others are sparse, the workload
    is not balanced.
 4. Open the **CPU Load Section** to confirm: one core at 90%+ while others are at 20%.
@@ -249,17 +236,11 @@ is not obvious from code review.
 1. Open the **Memory Dashboard → Quadrant B (Per-Thread Heap)**.
 2. Enable all threads in the selector.
 3. Look for a thread whose outstanding heap bytes grow monotonically without decreasing.
-
-   > *[Screenshot: Per-Thread Heap chart showing one thread's line rising continuously while others are flat]*
-
 4. Note the thread name (e.g., `cam_encoder`).
 5. Switch to the **Heap Profiler → Tab 1 (Heap Allocations)**.
 6. Filter by the `cam_encoder` thread.
 7. Enable the **"Leaked only"** filter to show only allocations without a corresponding free.
 8. Sort by `Size` descending to find the largest leaked allocations.
-
-   > *[Screenshot: Heap Allocations table filtered to leaked allocations for cam_encoder thread]*
-
 9. Click a leaked allocation row to see the full call stack in the **Call Stack Panel**.
 10. The **Leak Report** panel shows a ranked summary of leaked call paths.
 
@@ -278,9 +259,6 @@ but not confirmed.
 1. Open the **Memory Dashboard → Quadrant A (Per-Thread Stack)**.
 2. Enable all threads in the selector.
 3. Look for threads where the stack HWM line is close to the allocated stack size.
-
-   > *[Screenshot: Per-Thread Stack chart showing one thread's HWM approaching the allocated size line]*
-
 4. The **System Overview** panel shows hardware stack protection status (guard bands).
 5. If `hw_stack_protection = True`, a guard band violation would have triggered a fault.
 6. Use the **Selection Details** panel (click a segment in the CPU Timeline) to see
@@ -301,9 +279,6 @@ code path is allocating the most memory.
 1. Open the **Heap Profiler → Tab 2 (Allocation Flamegraph)**.
 2. The flamegraph shows call paths weighted by bytes allocated. The widest node at the top
    is the allocation site consuming the most memory.
-
-   > *[Screenshot: Allocation Flamegraph showing a wide node for encode_slice → k_malloc]*
-
 3. Click the widest node to zoom into its subtree and see the full call path.
 4. The **Call-Path Aggregation Table** below the flamegraph shows exact byte counts and
    allocation counts per unique call path.
@@ -325,9 +300,6 @@ find the hottest functions.
 1. Open the **Heap Profiler → Tab 3 (Thread Profiling)**.
 2. Select the target thread (e.g., `cam_encoder`) from the thread filter.
 3. Enable **Exclusive mode** to find the exact instruction where CPU time is spent.
-
-   > *[Screenshot: Hot Functions table showing encode_slice at 45% exclusive CPU time]*
-
 4. The **CPU Flamegraph** shows the full call-stack tree weighted by sample count.
 5. Click a node to zoom into the subtree and identify the hot call path.
 6. Switch to **Inclusive mode** to find expensive application-level functions that call
@@ -347,9 +319,6 @@ queues). The root cause is unknown.
 
 1. Open the **Memory Dashboard → Quadrant C (Memory Slab)**.
 2. Observe the Used blocks line approaching the Max blocks line.
-
-   > *[Screenshot: Memory Slab chart showing Used blocks reaching Max blocks during a burst]*
-
 3. Identify the time window when slab exhaustion occurs.
 4. Switch to the **CPU Dashboard** and use **Range Selection** to select that window.
 5. The **Range Summary** shows which threads were most active during the exhaustion window.
