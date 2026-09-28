@@ -42,6 +42,7 @@ from core.presentation.screens.components.timeline_canvas import TimelineCanvas
 # Thread State subsystem
 from core.domain.parsers.thread_state_machine import ThreadStateMachine
 from core.infrastructure.workers.thread_state_worker import ThreadStateWorker
+from core.infrastructure.symbol_resolver.pyelf_adapter import ElfSymbolResolver
 from core.presentation.viewmodels.thread_state_viewmodel import ThreadStateViewModel
 from core.presentation.themes.dark_theme import (
     BG_DARK, BG_PANEL, DIM_COLOR, GOLD, GREEN_OK, MAIN_WINDOW_QSS,
@@ -96,6 +97,10 @@ class MainWindow(QMainWindow):
 
         self._trace_data:    Optional[TraceData]      = None
         self._load_thread:   Optional[TraceLoadThread] = None
+
+        # Shared ELF symbol resolver — used by both the Heap Profiler and the
+        # Thread State Canvas for PC-to-function-name resolution.
+        self._resolver = ElfSymbolResolver()
 
         # ── Window setup ──────────────────────────────────────────────────────
         self.setWindowTitle('zTracer System Analyzer')
@@ -408,6 +413,13 @@ class MainWindow(QMainWindow):
         self._thread_state_worker.finished.connect(_on_ts_finished)
         self._thread_state_worker.start()
 
+        # Pass TraceData to the thread state canvas so it can build the
+        # per-thread callstack sample index for RUNNING function attribution.
+        if (self._timeline._thread_state_section is not None):
+            self._timeline._thread_state_section.set_trace_data(trace_data)
+            # Also pass the current resolver (may already have an ELF path)
+            self._timeline._thread_state_section.set_resolver(self._resolver)
+
         name  = Path(trace_data.path).name
         n_ev  = trace_data.total_parsed_events()
         n_mig = len(trace_data.migration_events)
@@ -523,6 +535,10 @@ class MainWindow(QMainWindow):
 
     def set_elf_path(self, path: str) -> None:
         self._heap.set_elf_path(path)
+        # Configure the shared resolver and propagate to the thread state canvas
+        self._resolver.set_elf(path)
+        if (self._timeline._thread_state_section is not None):
+            self._timeline._thread_state_section.set_resolver(self._resolver)
 
     def _set_elf_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

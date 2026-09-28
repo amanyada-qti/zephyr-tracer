@@ -20,5 +20,7 @@ rsource "dummy_audio/Kconfig"
 rsource "dummy_network/Kconfig"
 rsource "dummy_display/Kconfig"
 rsource "dummy_sensor/Kconfig"
+rsource "dummy_sync/Kconfig"
+rsource "dummy_mem_test/Kconfig"
 
 endif # DUMMY_APPS_ENABLED

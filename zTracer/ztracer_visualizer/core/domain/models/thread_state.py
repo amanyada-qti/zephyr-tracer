@@ -9,36 +9,71 @@ intervals), and Transition (audit-log entries) used by ThreadStateMachine
 and consumed by the presentation layer.
 
 No UI framework dependencies — pure Python dataclasses only.
+
+State hierarchy
+───────────────
+  STATE_BLOCKED   (0) — Generic blocked (backward compat / unknown cause)
+  STATE_READY     (1) — In the scheduler run queue, waiting for a CPU
+  STATE_RUNNING   (2) — Executing on a CPU core
+  STATE_SLEEPING  (3) — Blocked on a timeout (k_sleep / k_busy_wait)
+  STATE_PENDING   (4) — Blocked on a synchronization object (sem/mutex/msgq)
+  STATE_SUSPENDED (5) — Explicitly suspended via k_thread_suspend()
+  STATE_DEAD      (6) — Terminated via k_thread_abort() or natural exit
+
+Backward compatibility
+──────────────────────
+  STATE_BLOCKED is kept as the generic fallback for traces captured without
+  CONFIG_TRACING_MUTEX / CONFIG_TRACING_SEMAPHORE, or when the retroactive
+  correction algorithm cannot determine the exact blocking cause.
+  New code should prefer STATE_SLEEPING or STATE_PENDING where the cause
+  is known.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 # ── State constants ───────────────────────────────────────────────────────────
 # Stored as uint8 in NumPy arrays for memory efficiency.
 
-STATE_BLOCKED: int = 0
-STATE_READY:   int = 1
-STATE_RUNNING: int = 2
+STATE_BLOCKED:   int = 0   # Generic blocked (backward compat / unknown cause)
+STATE_READY:     int = 1   # In the scheduler run queue
+STATE_RUNNING:   int = 2   # Executing on a CPU core
+STATE_SLEEPING:  int = 3   # Blocked on a timeout (k_sleep)
+STATE_PENDING:   int = 4   # Blocked on a sync object (sem/mutex/msgq)
+STATE_SUSPENDED: int = 5   # k_thread_suspend() called
+STATE_DEAD:      int = 6   # k_thread_abort() / natural exit
 
 STATE_NAMES: dict[int, str] = {
-    STATE_BLOCKED: 'BLOCKED',
-    STATE_READY:   'READY',
-    STATE_RUNNING: 'RUNNING',
+    STATE_BLOCKED:   'BLOCKED',
+    STATE_READY:     'READY',
+    STATE_RUNNING:   'RUNNING',
+    STATE_SLEEPING:  'SLEEPING',
+    STATE_PENDING:   'PENDING',
+    STATE_SUSPENDED: 'SUSPENDED',
+    STATE_DEAD:      'DEAD',
 }
 
 # Events that indicate a thread is about to block on the next switch-out.
-# These events carry no thread_id in the CTF log, so they are captured in
-# the ThreadStateMachine.pending_blocking_event register and consumed once
-# at the next thread_switched_out event.
+# These events carry no thread_id in the CTF log, so they are matched to
+# the next thread_switched_out via timestamp proximity.
+#
+# Note: thread_sched_pend is NOT listed here because it carries an explicit
+# thread_id and is handled directly in ThreadStateMachine._handle_event().
 BLOCKING_EVENTS: frozenset[str] = frozenset({
     'mutex_lock_blocking',
     'semaphore_take_blocking',
-    'thread_sched_pend',
     'k_sleep_enter',
 })
+
+# Mapping from blocking event name to the resulting state
+BLOCKING_EVENT_STATE: dict[str, int] = {
+    'k_sleep_enter':            STATE_SLEEPING,
+    'mutex_lock_blocking':      STATE_PENDING,
+    'semaphore_take_blocking':  STATE_PENDING,
+    'thread_sched_pend':        STATE_PENDING,
+}
 
 
 # ── Domain dataclasses ────────────────────────────────────────────────────────
@@ -54,11 +89,27 @@ class StateSegment:
 
     Timestamps are stored as relative seconds:
         rel_ts = (abs_ts_ns - first_ts_ns) / 1e9
+
+    tentative
+    ─────────
+    When True, this segment was opened by a thread_switched_out event with
+    no preceding explicit blocking event.  The state is tentatively set to
+    STATE_READY (preempted heuristic).
+
+    If a thread_sched_ready event is later observed for this thread before
+    its next thread_switched_in, the segment is retroactively corrected to
+    STATE_PENDING (implicit_block) — proving the thread was removed from the
+    ready queue and was actually blocked.
+
+    If thread_switched_in fires without any intermediate thread_sched_ready,
+    the tentative flag is cleared and the segment remains STATE_READY
+    (preemption confirmed).
     """
-    start_ts: float
-    end_ts:   Optional[float]   # None = still active
-    state:    int               # STATE_BLOCKED | STATE_READY | STATE_RUNNING
-    cause:    str               # Trigger event name (e.g. 'k_sleep_enter')
+    start_ts:  float
+    end_ts:    Optional[float]   # None = still active
+    state:     int               # STATE_* constant
+    cause:     str               # Trigger event name (e.g. 'k_sleep_enter')
+    tentative: bool = field(default=False)  # May be retroactively corrected
 
     @property
     def duration(self) -> Optional[float]:
@@ -79,7 +130,7 @@ class Transition:
 
     Example row:
         ts=0.009213  thread_name='cam_encoder'  tid=1073927120
-        prev_state='RUNNING'  new_state='BLOCKED'  cause='k_sleep_enter'
+        prev_state='RUNNING'  new_state='SLEEPING'  cause='k_sleep_enter'
     """
     ts:          float
     thread_name: str

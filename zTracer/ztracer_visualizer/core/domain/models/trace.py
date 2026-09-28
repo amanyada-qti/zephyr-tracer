@@ -217,6 +217,31 @@ class TraceData:
         return self.events.get('_seq_to_ptr', {})
 
     @property
+    def seq_to_size(self) -> dict:
+        """seq → size mapping emitted by perf_heap_alloc_sz (Blocker 3 fix).
+
+        Returns an empty dict for traces captured before the fix was applied,
+        allowing heap_profiler._build_records() to fall back to the legacy
+        timestamp-window zip automatically.
+        """
+        return self.events.get('_seq_to_size', {})
+
+    @property
+    def seq_to_tid(self) -> dict:
+        """seq → tid mapping emitted by perf_heap_alloc_tid (Fix 1 — SMP race fix).
+
+        Binds each allocation sequence number to the TID of the allocating thread
+        in the probe's own argument fields, eliminating the positional-zip race
+        that caused ~1.9% of allocations to be attributed to the wrong thread on
+        a 2-CPU system.
+
+        Returns an empty dict for traces captured before the fix was applied,
+        allowing heap_profiler._build_records() to fall back to the legacy
+        timestamp-window zip automatically.
+        """
+        return self.events.get('_seq_to_tid', {})
+
+    @property
     def thread_callstack_events(self) -> List[tuple]:
         return self.events.get('perf_cs_thread', [])
 
@@ -282,7 +307,10 @@ class TraceData:
 
     @property
     def guard_band_events(self) -> List[tuple]:
-        return self.events.get('perf_guard_band_size', [])
+        # Accept both old name (perf_guard_band_size, 20 chars — caused CTF desync)
+        # and new safe name (perf_guard_band, 15 chars).
+        return (self.events.get('perf_guard_band', [])
+                or self.events.get('perf_guard_band_size', []))
 
     @property
     def vas_pas_events(self) -> List[tuple]:
@@ -364,6 +392,36 @@ class TraceData:
             len(v) for k, v in self.events.items()
             if not k.startswith('_') and isinstance(v, list)
         )
+
+    @property
+    def free_site_events(self) -> List[tuple]:
+        """Free-site attribution events from perf_heap_free_ev.
+
+        Each entry: (ts: float, seq: int, free_site_pc: int, flags: int)
+          seq          = alloc sequence number of the freed block
+          free_site_pc = PC of the direct caller of k_free
+          flags        = 0 (k_free) or 1 (k_realloc old-block release)
+
+        Empty list for traces captured before the Call-Chain Ledger firmware.
+        """
+        return self.events.get('_free_events', [])
+
+    @property
+    def shadow_overflow_events(self) -> List[tuple]:
+        """Shadow table overflow diagnostic events (perf_heap_shadow_ovf).
+
+        Each entry: (ts: float, overflow_count: int, shadow_size: int)
+        Empty list when no overflow occurred.
+        """
+        return self.events.get('perf_heap_shadow_ovf', [])
+
+    def has_free_attribution(self) -> bool:
+        """Return True if this trace contains free-site attribution data.
+
+        Used by the Call-Chain Memory Ledger tab to decide whether to show
+        the full owner+releaser view or the owner-only degraded view.
+        """
+        return bool(self.free_site_events)
 
     def has_callstack_data(self) -> bool:
         return bool(self.alloc_callstacks)

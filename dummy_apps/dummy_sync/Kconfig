@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config DUMMY_SYNC_ENABLED
+	bool "Enable dummy synchronization module"
+	default n
+	help
+	  Enables a dummy module that exercises Zephyr semaphores, mutexes,
+	  and timers to generate synchronization-related CTF trace events:
+
+	    semaphore_take_blocking  — sync_waiter blocks on k_sem_take
+	    mutex_lock_blocking      — mutex_high blocks on k_mutex_lock
+	    semaphore_give_*         — timer callback gives the semaphore
+	    mutex_unlock_*           — both threads release the mutex
+
+	  These events are required to observe PENDING thread states in the
+	  Thread State Timeline.
+
+	  Requires:
+	    CONFIG_TRACING_SEMAPHORE=y
+	    CONFIG_TRACING_MUTEX=y
+	    CONFIG_TRACING_TIMER=y   (optional — adds timer events)

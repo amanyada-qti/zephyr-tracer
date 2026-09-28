@@ -50,7 +50,7 @@ Key design properties:
 from __future__ import annotations
 
 import bisect
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore    import Qt, QRect
 from PySide6.QtGui     import QColor, QFont, QFontMetrics, QPainter, QPen
@@ -60,7 +60,10 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
-from core.domain.models.thread_state import STATE_BLOCKED, STATE_READY, STATE_RUNNING
+from core.domain.models.thread_state import (
+    STATE_BLOCKED, STATE_READY, STATE_RUNNING,
+    STATE_SLEEPING, STATE_PENDING, STATE_SUSPENDED, STATE_DEAD,
+)
 from core.presentation.themes.dark_theme import (
     BG_DARK, BG_PANEL, SEP_COLOR, TEXT_COLOR, DIM_COLOR, GOLD,
 )
@@ -83,22 +86,51 @@ THREAD_LANE_ORIGIN: int = THREAD_HEADER_H   # Y of the first lane / first label
 THREAD_ROW_H:       int = LANE_H + LANE_GAP + SEP_H   # 19 px per row
 
 # State block colors — consistent with the rest of the dark theme
-COLOR_RUNNING = '#3fb950'   # Green
-COLOR_READY   = '#9ec820'   # Yellow-green
-COLOR_BLOCKED = '#58a6ff'   # Blue
-COLOR_TRACK   = '#1a1e26'   # Empty track background (Overview Mode)
+COLOR_RUNNING   = '#3fb950'   # Vibrant green  — executing on CPU
+COLOR_READY     = '#9ec820'   # Yellow-green   — in ready queue / preempted
+COLOR_BLOCKED   = '#58a6ff'   # Soft blue      — generic block (backward compat)
+COLOR_SLEEPING  = '#1f6feb'   # Royal blue     — timed sleep (k_sleep_enter)
+COLOR_PENDING   = '#f0883e'   # Orange         — blocked on mutex/semaphore
+COLOR_SUSPENDED = '#a371f7'   # Purple         — k_thread_suspend()
+COLOR_DEAD      = '#8b949e'   # Neutral grey   — aborted / terminated
+COLOR_TRACK     = '#1a1e26'   # Empty track background (Overview Mode)
 
 _STATE_COLORS = {
-    STATE_RUNNING: QColor(COLOR_RUNNING),
-    STATE_READY:   QColor(COLOR_READY),
-    STATE_BLOCKED: QColor(COLOR_BLOCKED),
+    STATE_RUNNING:   QColor(COLOR_RUNNING),
+    STATE_READY:     QColor(COLOR_READY),
+    STATE_BLOCKED:   QColor(COLOR_BLOCKED),
+    STATE_SLEEPING:  QColor(COLOR_SLEEPING),
+    STATE_PENDING:   QColor(COLOR_PENDING),
+    STATE_SUSPENDED: QColor(COLOR_SUSPENDED),
+    STATE_DEAD:      QColor(COLOR_DEAD),
 }
 
 # State name labels drawn on blocks (high-contrast dark text on pastel colors)
 _STATE_LABELS = {
-    STATE_RUNNING: 'RUNNING',
-    STATE_READY:   'READY',
-    STATE_BLOCKED: 'BLOCKED',
+    STATE_RUNNING:   'RUNNING',
+    STATE_READY:     'READY',
+    STATE_BLOCKED:   'BLOCKED',
+    STATE_SLEEPING:  'SLEEPING',
+    STATE_PENDING:   'PENDING',
+    STATE_SUSPENDED: 'SUSPENDED',
+    STATE_DEAD:      'DEAD',
+}
+
+
+# Cause-to-short-label mapping for non-RUNNING state blocks.
+# Used to render "PENDING (semaphore)" instead of just "PENDING".
+_CAUSE_SHORT: Dict[str, str] = {
+    'semaphore_take_blocking': 'semaphore',
+    'mutex_lock_blocking':     'mutex',
+    'thread_sched_pend':       'sched_pend',
+    'implicit_block':          'implicit',
+    'k_sleep_enter':           'k_sleep',
+    'thread_sched_ready':      'woken',
+    'preempted':               'preempted',
+    'thread_suspend':          'suspended',
+    'thread_abort':            'aborted',
+    'thread_resume':           'resumed',
+    'thread_switched_out':     'preempted',
 }
 
 # Sidebar width — must match _SIDEBAR_W in timeline_canvas.py so that the
@@ -187,6 +219,69 @@ class _LaneCanvas(QOpenGLWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setStyleSheet(f'background: {BG_DARK};')
 
+        # ── Trace data and symbol resolver (optional) ─────────────────────
+        # Set via set_trace_data() and set_resolver() after loading.
+        # Used to annotate RUNNING blocks with the executing function name
+        # and non-RUNNING blocks with the exact blocking cause.
+        self._trace_data = None
+        self._tid_to_idx: Dict[int, int] = {}   # tid → thread_idx
+        self._cs_by_tidx: Dict[int, List] = {}  # tidx → [(ts, pc), ...]
+        self._resolver    = None
+
+
+    def set_trace_data(self, trace_data) -> None:
+        """Attach TraceData for RUNNING function attribution.
+
+        Builds a per-thread sorted callstack sample index from
+        perf_cs_thread events (depth==0 only) for O(log N) lookup
+        during draw.  Call once after the trace is loaded.
+        """
+        self._trace_data = trace_data
+        # Map tid (32-bit) -> thread_idx for O(1) lookup during draw
+        self._tid_to_idx = {
+            (int(tid) & 0xFFFFFFFF): int(idx)
+            for _, idx, tid in trace_data.events.get('perf_tid_map', [])
+        }
+        # Pre-build per-thread sorted callstack sample lists (depth==0 only)
+        cs: Dict[int, List] = {}
+        for ts, tidx, depth, pc in trace_data.thread_callstack_events:
+            if depth == 0 and pc != 0:
+                cs.setdefault(int(tidx), []).append((ts, int(pc)))
+        for tidx in cs:
+            cs[tidx].sort()
+        self._cs_by_tidx = cs
+
+    def set_resolver(self, resolver) -> None:
+        """Attach an ELF symbol resolver for PC-to-function-name resolution.
+
+        resolver must implement resolve(pc: int) -> str.
+        Pass None to revert to raw hex PC display.
+        """
+        self._resolver = resolver
+
+    def _get_running_func(self, tid: int, t_start: float, t_end: float) -> str:
+        """Return the function name executing during [t_start, t_end] for tid.
+
+        Uses binary search on the pre-built callstack sample index.
+        Returns '' if no sample falls in the range or no data is available.
+        """
+        tidx = self._tid_to_idx.get(tid)
+        if tidx is None:
+            return ''
+        samples = self._cs_by_tidx.get(tidx, [])
+        if not samples:
+            return ''
+        # Binary search: find first sample with ts >= t_start
+        lo = bisect.bisect_left(samples, (t_start,))
+        if lo < len(samples) and samples[lo][0] <= t_end:
+            pc = samples[lo][1]
+            if self._resolver is not None and self._resolver.is_configured:
+                resolved = self._resolver.resolve(pc)
+                # Strip source location '  (file:line)' for block text brevity
+                return resolved.split('  ')[0].strip() if '  ' in resolved else resolved
+            return f'0x{pc:08x}'
+        return ''
+
     # ── Painting ───────────────────────────────────────────────────────────────
 
     def paintGL(self) -> None:
@@ -230,7 +325,7 @@ class _LaneCanvas(QOpenGLWidget):
                 segments = sm.timelines.get(tid, [])
                 if segments:
                     self._draw_segments(p, segments, lane_top, scale_x, off_x,
-                                        left_time, right_time, W)
+                                        left_time, right_time, W, tid)
 
             # C. Draw horizontal separator line below the lane
             sep_y = lane_top + LANE_H + LANE_GAP
@@ -259,6 +354,7 @@ class _LaneCanvas(QOpenGLWidget):
         left_time:  float,
         right_time: float,
         W:          int,
+        tid:        int = 0,
     ) -> None:
         """
         Draw visible state blocks for one lane using binary-search culling.
@@ -298,16 +394,30 @@ class _LaneCanvas(QOpenGLWidget):
             color = _STATE_COLORS.get(seg.state, QColor(COLOR_TRACK))
             p.fillRect(draw_x, lane_top, draw_w, LANE_H, color)
 
-            # Draw state name label on the block when it is wide enough to read
+            # Draw state name label on the block when it is wide enough to read.
+            # When draw_w > 80 and data is available, show a detailed label:
+            #   RUNNING  -> RUNNING (func_name)  or  RUNNING (0xPC)
+            #   PENDING  -> PENDING (semaphore)  or  PENDING (mutex)
+            #   SLEEPING -> SLEEPING (k_sleep)
+            #   READY    -> READY (woken)  or  READY (preempted)
             if draw_w > 50:
-                state_lbl = _STATE_LABELS.get(seg.state, '')
-                if state_lbl:
+                base_lbl = _STATE_LABELS.get(seg.state, '')
+                if base_lbl:
+                    if draw_w > 80:
+                        if seg.state == STATE_RUNNING:
+                            func_name = self._get_running_func(tid, seg.start_ts, end_ts)
+                            display_lbl = f'{base_lbl} ({func_name})' if func_name else base_lbl
+                        else:
+                            reason = _CAUSE_SHORT.get(seg.cause, '')
+                            display_lbl = f'{base_lbl} ({reason})' if reason else base_lbl
+                    else:
+                        display_lbl = base_lbl
                     p.setFont(lbl_font)
                     p.setPen(QColor('#16181d'))   # high-contrast dark text
                     p.drawText(
                         QRect(draw_x, lane_top, draw_w, LANE_H),
                         Qt.AlignCenter | Qt.TextSingleLine,
-                        state_lbl,
+                        display_lbl,
                     )
 
 
@@ -443,6 +553,14 @@ class ThreadStateCanvas(QWidget):
         vm.state_changed.connect(self._yaxis.update)
 
     # ── Public API ─────────────────────────────────────────────────────────────
+
+    def set_trace_data(self, trace_data) -> None:
+        """Pass TraceData to the lane canvas for RUNNING function attribution."""
+        self._canvas.set_trace_data(trace_data)
+
+    def set_resolver(self, resolver) -> None:
+        """Pass an ELF symbol resolver to the lane canvas for PC resolution."""
+        self._canvas.set_resolver(resolver)
 
     def load_complete(self) -> None:
         """

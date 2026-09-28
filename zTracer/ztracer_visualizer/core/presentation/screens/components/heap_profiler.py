@@ -29,16 +29,17 @@ import os
 from typing import Optional, List, Dict
 from collections import defaultdict
 
-from PySide6.QtCore    import Qt, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Signal
+from PySide6.QtCore    import Qt, QAbstractTableModel, QAbstractItemModel, QModelIndex, QSortFilterProxyModel, Signal
 from PySide6.QtGui     import QColor, QFont, QBrush, QPainter, QPen, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSplitter,
-    QTableView, QHeaderView, QTextEdit, QLineEdit, QPushButton,
+    QTableView, QTreeView, QHeaderView, QTextEdit, QLineEdit, QPushButton,
     QFileDialog, QSizePolicy, QFrame, QComboBox, QCheckBox,
     QTabWidget, QToolTip,
 )
 
 from core.domain.models.trace import TraceData
+from core.domain.analytics.call_chain_ledger import build_ledger_from_trace, LedgerNode
 from core.infrastructure.workers.symbol_resolver_worker import SymbolResolverWorker
 from core.presentation.themes.dark_theme import (
     BG_DARK, BG_PANEL, BG_HEADER, SEP_COLOR, TEXT_COLOR, DIM_COLOR,
@@ -564,6 +565,7 @@ _CP_PATH, _CP_BYTES, _CP_COUNT, _CP_AVG, _CP_PCT = range(5)
 _CP_SORT_ROLE = Qt.UserRole + 11
 
 
+
 class _CallPathTableModel(QAbstractTableModel):
     """Model for the call-path aggregation table.
 
@@ -669,6 +671,314 @@ def _make_cp_table(model) -> QTableView:
     return tv
 
 
+# ── Call-Chain Ledger tree model ──────────────────────────────────────────────
+
+# Fix 5A: self + inclusive column pairs; Fix 5B: cross-chain glyph in Call Chain
+_LEDGER_COLS = [
+    'Call Chain',    # 0 — function name + child-count badge + ↔ glyph
+    'Alloc(self)',   # 1 — bytes allocated at THIS exact call path (not children)
+    'Alloc(incl)',   # 2 — bytes allocated through this path + all descendants
+    'OUTSTANDING',   # 3 — alloc_incl − freed_incl (red if > 0)
+    'Released',      # 4 — bytes this function released via k_free (any owner)
+    'Allocs',        # 5 — k_malloc call count (inclusive)
+]
+_LC_CHAIN, _LC_ALLOC_SELF, _LC_ALLOC_INCL, _LC_OUTSTANDING, _LC_RELEASED, _LC_ALLOCS = range(6)
+
+# Proportional bar characters (Fix 5C)
+_BAR_FULL  = '▇'
+_BAR_EMPTY = '░'
+_BAR_WIDTH = 8
+
+
+def _make_bar(value: int, max_value: int) -> str:
+    """Return an 8-char proportional bar string, e.g. '▇▇▇▇░░░░ 50%'."""
+    if max_value <= 0:
+        return ''
+    pct = min(1.0, value / max_value)
+    filled = round(pct * _BAR_WIDTH)
+    bar = _BAR_FULL * filled + _BAR_EMPTY * (_BAR_WIDTH - filled)
+    return f'{bar} {pct * 100:.0f}%'
+
+
+class _LedgerTreeModel(QAbstractItemModel):
+    """Real tree model for the Call-Chain Memory Ledger.
+
+    Implements QAbstractItemModel so that QTreeView can render collapsible
+    branches.  Each LedgerNode is stored as the internalPointer() of its
+    QModelIndex.  Children are sorted by alloc_incl descending.
+
+    Per-thread root nodes are the top-level items (level 0).  Top-level
+    functions are their children (level 1).  Deeper call-chain nodes follow.
+
+    Fix 4:  hasChildren() override — branch indicator only on nodes with children.
+    Fix 5A: Alloc(self) + Alloc(incl) column pair.
+    Fix 5B: ↔ glyph on nodes that released cross-chain blocks.
+    Fix 5C: proportional bar in Alloc(incl) column.
+    Fix 5G: contributing-PC list surfaced via Qt.UserRole+1.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._top_nodes: List[LedgerNode] = []
+        self._resolver = None
+        self._show_only_outstanding = False
+        self._min_bytes: int = 0          # Fix 5E: noise filter threshold
+        self._max_alloc_incl: int = 1     # Fix 5C: denominator for bar
+
+    def set_resolver(self, r) -> None:
+        self._resolver = r
+
+    def load(self, top_nodes: List[LedgerNode],
+             show_only_outstanding: bool = False,
+             min_bytes: int = 0) -> None:
+        """Set the top-level nodes and reset the model."""
+        self.beginResetModel()
+        self._top_nodes = list(top_nodes)
+        self._show_only_outstanding = show_only_outstanding
+        self._min_bytes = min_bytes
+        # Compute max alloc_incl across top nodes for proportional bar (Fix 5C)
+        self._max_alloc_incl = max(
+            (n.alloc_incl for n in top_nodes), default=1) or 1
+        self.endResetModel()
+
+    def _visible_children(self, node: LedgerNode) -> List[LedgerNode]:
+        """Return sorted, optionally filtered children of node."""
+        children = sorted(node.children.values(),
+                          key=lambda n: n.alloc_incl, reverse=True)
+        if self._show_only_outstanding:
+            children = [c for c in children if c.outstanding_incl > 0]
+        if self._min_bytes > 0:
+            children = [c for c in children if c.alloc_incl >= self._min_bytes]
+        return children
+
+    # ── Fix 4: hasChildren() — branch indicator only when children exist ──────
+
+    def hasChildren(self, parent=QModelIndex()) -> bool:
+        if not parent.isValid():
+            return bool(self._top_nodes)
+        node: LedgerNode = parent.internalPointer()
+        if not node.children:
+            return False
+        if self._show_only_outstanding:
+            return any(c.outstanding_incl > 0 for c in node.children.values())
+        if self._min_bytes > 0:
+            return any(c.alloc_incl >= self._min_bytes for c in node.children.values())
+        return True
+
+    # ── QAbstractItemModel interface ──────────────────────────────────────
+
+    def index(self, row: int, col: int, parent=QModelIndex()) -> QModelIndex:
+        if not self.hasIndex(row, col, parent):
+            return QModelIndex()
+        if not parent.isValid():
+            # Top-level: thread root nodes
+            if row < len(self._top_nodes):
+                return self.createIndex(row, col, self._top_nodes[row])
+            return QModelIndex()
+        parent_node: LedgerNode = parent.internalPointer()
+        children = self._visible_children(parent_node)
+        if row < len(children):
+            return self.createIndex(row, col, children[row])
+        return QModelIndex()
+
+    def parent(self, index: QModelIndex) -> QModelIndex:
+        if not index.isValid():
+            return QModelIndex()
+        node: LedgerNode = index.internalPointer()
+        parent_node = node.parent
+        if parent_node is None:
+            return QModelIndex()   # node is a top-level item
+        # Find the row of parent_node in its own parent's children
+        grandparent = parent_node.parent
+        if grandparent is None:
+            # parent_node is a top-level node
+            try:
+                row = self._top_nodes.index(parent_node)
+            except ValueError:
+                return QModelIndex()
+        else:
+            siblings = self._visible_children(grandparent)
+            try:
+                row = siblings.index(parent_node)
+            except ValueError:
+                return QModelIndex()
+        return self.createIndex(row, 0, parent_node)
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        if not parent.isValid():
+            return len(self._top_nodes)
+        node: LedgerNode = parent.internalPointer()
+        return len(self._visible_children(node))
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return len(_LEDGER_COLS)
+
+    def headerData(self, section: int, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return _LEDGER_COLS[section]
+        if orientation == Qt.Horizontal and role == Qt.ToolTipRole:
+            tips = [
+                'Call path (outermost → allocation site).  ⊕N = N child paths.  ↔ = cross-chain free.',
+                'Bytes allocated at THIS exact call path only (not children).',
+                'Bytes allocated through this path + all descendants.  Bar = % of thread root.',
+                'Bytes still outstanding (alloc_incl − freed_incl).  ⚠ = leak risk.',
+                'Bytes this function released via k_free (any owner, incl. cross-chain).',
+                'Number of k_malloc calls (inclusive of descendants).',
+            ]
+            return tips[section] if section < len(tips) else None
+        return None
+
+    def data(self, index: QModelIndex, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        node: LedgerNode = index.internalPointer()
+        col = index.column()
+
+        if role == Qt.DisplayRole:
+            if col == _LC_CHAIN:
+                # QTreeView draws the branch indicator; just return the name.
+                # Fix 5B: append ↔ glyph if this node performed cross-chain frees.
+                # Fix 4:  append ⊕N child-count badge when children exist.
+                if node.pc == 0:
+                    name = node.name   # thread root or synthetic node
+                else:
+                    name = (self._resolver.resolve(node.pc)
+                            if self._resolver else node.name)
+                n_children = len(self._visible_children(node))
+                badge = f'  ⊕{n_children}' if n_children > 0 else ''
+                cross = '  ↔' if node.cross_frees else ''
+                return f'{name}{badge}{cross}'
+
+            if col == _LC_ALLOC_SELF:
+                # Show self bytes; dim if zero (leaf or no direct allocs)
+                return _fmt_bytes(node.alloc_self) if node.alloc_self > 0 else '—'
+
+            if col == _LC_ALLOC_INCL:
+                # Fix 5C: proportional bar
+                bar = _make_bar(node.alloc_incl, self._max_alloc_incl)
+                return f'{_fmt_bytes(node.alloc_incl)}  {bar}'
+
+            if col == _LC_OUTSTANDING:
+                v = node.outstanding_incl
+                return (f'{_fmt_bytes(v)} ⚠' if v > 0 else _fmt_bytes(v))
+
+            if col == _LC_RELEASED:
+                if node.released_incl == 0:
+                    return '—'
+                cross_marker = ' ↔' if node.cross_frees else ''
+                return f'{_fmt_bytes(node.released_incl)}{cross_marker}'
+
+            if col == _LC_ALLOCS:
+                return str(node.alloc_cnt_incl)
+
+        if role == Qt.ForegroundRole:
+            if col == _LC_OUTSTANDING:
+                return QBrush(QColor(RED_ERR if node.outstanding_incl > 0 else DIM_COLOR))
+            if col == _LC_ALLOC_INCL:  return QBrush(QColor(GOLD))
+            if col == _LC_ALLOC_SELF:
+                return QBrush(QColor(GOLD) if node.alloc_self > 0 else QColor(DIM_COLOR))
+            if col == _LC_RELEASED:
+                return QBrush(QColor(GREEN_OK) if node.released_incl > 0 else QColor(DIM_COLOR))
+            return QBrush(QColor(TEXT_COLOR))
+
+        if role == Qt.BackgroundRole:
+            return QBrush(QColor(BG_DARK))
+
+        if role == Qt.FontRole:
+            f = QFont('monospace', 8)
+            if col == _LC_CHAIN and node.parent is None:
+                f.setBold(True)   # thread root rows are bold
+            return f
+
+        if role == Qt.UserRole:
+            return node   # raw node for detail panel
+
+        if role == Qt.UserRole + 1:
+            # Fix 5G: contributing-PC set for the detail panel
+            return node.pcs
+
+        return None
+
+    def get_node_from_index(self, index: QModelIndex) -> Optional[LedgerNode]:
+        """Return the LedgerNode for a model index, or None."""
+        if index.isValid():
+            return index.internalPointer()
+        return None
+
+
+# ── Top Allocation Sites flat table (Fix 5D) ─────────────────────────────────
+
+_TS_COLS = ['Thread', 'Function (leaf)', 'Alloc(incl)', 'Outstanding', 'Allocs']
+_TS_THREAD, _TS_FUNC, _TS_ALLOC, _TS_OUTSTANDING, _TS_ALLOCS = range(5)
+_TS_SORT_ROLE = Qt.UserRole + 30
+
+
+class _TopSitesModel(QAbstractTableModel):
+    """Flat table: top allocation sites aggregated across all threads.
+
+    Each row = one leaf function (alloc_self > 0) from the ledger tree,
+    sorted by outstanding bytes descending.  Answers the question
+    "which function leaks most overall?" independently of the tree view.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # [(thread_name, func_name, alloc_incl, outstanding_incl, alloc_cnt_incl)]
+        self._rows: list = []
+
+    def load(self, rows: list) -> None:
+        self.beginResetModel()
+        self._rows = rows
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return len(_TS_COLS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return _TS_COLS[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or index.row() >= len(self._rows):
+            return None
+        thread_name, func_name, alloc_incl, outstanding, alloc_cnt = self._rows[index.row()]
+        col = index.column()
+
+        if role == Qt.DisplayRole:
+            if col == _TS_THREAD:      return thread_name
+            if col == _TS_FUNC:        return func_name
+            if col == _TS_ALLOC:       return _fmt_bytes(alloc_incl)
+            if col == _TS_OUTSTANDING:
+                return (f'{_fmt_bytes(outstanding)} ⚠' if outstanding > 0
+                        else _fmt_bytes(outstanding))
+            if col == _TS_ALLOCS:      return str(alloc_cnt)
+
+        if role == Qt.ForegroundRole:
+            if col == _TS_OUTSTANDING:
+                return QBrush(QColor(RED_ERR if outstanding > 0 else DIM_COLOR))
+            if col == _TS_ALLOC:
+                return QBrush(QColor(GOLD))
+            return QBrush(QColor(TEXT_COLOR))
+
+        if role == Qt.BackgroundRole:
+            return QBrush(QColor(BG_DARK))
+
+        if role == Qt.FontRole:
+            return QFont('monospace', 8)
+
+        if role == _TS_SORT_ROLE:
+            if col == _TS_ALLOC:       return alloc_incl
+            if col == _TS_OUTSTANDING: return outstanding
+            if col == _TS_ALLOCS:      return alloc_cnt
+            return func_name
+
+        return None
+
+
 # ── Main HeapProfilerPanel ────────────────────────────────────────────────────
 
 class HeapProfilerPanel(QWidget):
@@ -695,6 +1005,7 @@ class HeapProfilerPanel(QWidget):
         self._trace_data:    Optional[TraceData]         = None
         self._resolver       = _ElfResolver()
         self._all_records:   List[AllocRecord]           = []
+        self._hier_cache:    dict                        = {}   # tid -> hierarchy list
         self._is_loaded      = False
         self._symbol_worker: Optional[SymbolResolverWorker] = None
 
@@ -1028,7 +1339,195 @@ class HeapProfilerPanel(QWidget):
 
         self._tabs.addTab(flame_tab, '\U0001f525  Allocation Flamegraph')
 
-        # ── Tab 3: Thread Profiling & CPU Flame Graph ─────────────────────
+        # ── Tab 3: Call-Chain Memory Ledger ───────────────────────────────
+        ledger_tab = QWidget()
+        ledger_tab.setStyleSheet(f'background: {BG_DARK};')
+        ledger_vbox = QVBoxLayout(ledger_tab)
+        ledger_vbox.setContentsMargins(6, 6, 6, 6)
+        ledger_vbox.setSpacing(4)
+
+        ledger_ctrl = QWidget()
+        ledger_ctrl.setStyleSheet(f'background: {BG_PANEL}; border-radius: 3px;')
+        ledger_ctrl_layout = QHBoxLayout(ledger_ctrl)
+        ledger_ctrl_layout.setContentsMargins(8, 4, 8, 4)
+        ledger_ctrl_layout.setSpacing(8)
+        ledger_ctrl_layout.addWidget(QLabel('Thread:'))
+        self._ledger_thread_combo = QComboBox()
+        self._ledger_thread_combo.setStyleSheet(
+            f'background: {BG_DARK}; color: {_INFO_TEXT}; '
+            f'border: 1px solid {SEP_COLOR}; font-size: 8pt; padding: 2px;')
+        self._ledger_thread_combo.setMinimumWidth(220)
+        self._ledger_thread_combo.currentIndexChanged.connect(self._on_ledger_thread_changed)
+        ledger_ctrl_layout.addWidget(self._ledger_thread_combo)
+        self._ledger_outstanding_only = QCheckBox('Only nodes holding memory')
+        self._ledger_outstanding_only.setStyleSheet(f'color: {RED_ERR}; font-size: 8pt;')
+        self._ledger_outstanding_only.toggled.connect(self._refresh_ledger_tree)
+        ledger_ctrl_layout.addWidget(self._ledger_outstanding_only)
+        # Fix 5E: noise filter — hide nodes below a byte threshold
+        ledger_ctrl_layout.addWidget(QLabel('Hide <'))
+        self._ledger_noise_combo = QComboBox()
+        self._ledger_noise_combo.setStyleSheet(
+            f'background: {BG_DARK}; color: {_INFO_TEXT}; '
+            f'border: 1px solid {SEP_COLOR}; font-size: 8pt; padding: 2px;')
+        for label, val in [('0 B (show all)', 0), ('1 K', 1024),
+                            ('10 K', 10240), ('100 K', 102400), ('1 M', 1048576)]:
+            self._ledger_noise_combo.addItem(label, userData=val)
+        self._ledger_noise_combo.currentIndexChanged.connect(self._refresh_ledger_tree)
+        ledger_ctrl_layout.addWidget(self._ledger_noise_combo)
+        ledger_ctrl_layout.addStretch()
+        self._ledger_stats_lbl = QLabel('No data')
+        self._ledger_stats_lbl.setStyleSheet(f'color: {DIM_COLOR}; font-size: 8pt;')
+        ledger_ctrl_layout.addWidget(self._ledger_stats_lbl)
+        ledger_vbox.addWidget(ledger_ctrl)
+
+        self._ledger_ovf_banner = QLabel('')
+        self._ledger_ovf_banner.setStyleSheet(
+            f'color: {RED_ERR}; font-size: 8pt; font-family: monospace; '
+            f'background: #2a0a0a; padding: 3px 8px; border: 1px solid {RED_ERR};')
+        self._ledger_ovf_banner.setVisible(False)
+        ledger_vbox.addWidget(self._ledger_ovf_banner)
+
+        self._ledger_mode_banner = QLabel(
+            '\u2139  Owner view only \u2014 free-site attribution requires firmware '
+            'with perf_heap_free_ev (rebuild with updated probe).')
+        self._ledger_mode_banner.setStyleSheet(
+            f'color: {GOLD}; font-size: 8pt; font-family: monospace; '
+            f'background: {BG_PANEL}; padding: 3px 8px;')
+        self._ledger_mode_banner.setVisible(False)
+        ledger_vbox.addWidget(self._ledger_mode_banner)
+
+        ledger_splitter = QSplitter(Qt.Vertical)
+        ledger_splitter.setStyleSheet(
+            'QSplitter::handle { background: #555; height: 4px; }'
+            'QSplitter::handle:hover { background: #fff; }')
+
+        tree_container = QWidget()
+        tree_container.setStyleSheet(f'background: {BG_DARK};')
+        tree_vbox = QVBoxLayout(tree_container)
+        tree_vbox.setContentsMargins(0, 0, 0, 0)
+        tree_vbox.setSpacing(2)
+        tree_hdr = QLabel(
+            '  \U0001f333  Call-Chain Memory Ledger  '
+            '(outermost function first \u00b7 click column header to sort)')
+        tree_hdr.setStyleSheet(
+            f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
+            f'background: {BG_HEADER}; padding: 4px 6px;')
+        tree_vbox.addWidget(tree_hdr)
+
+        self._ledger_model = _LedgerTreeModel(self)
+        self._ledger_model.set_resolver(self._resolver)
+
+        # QTreeView with the real QAbstractItemModel — provides collapsible branches.
+        # Fix 4b: Do NOT style QTreeView::branch with background — that replaces the
+        # native expand/collapse arrow painting.  Only set background on ::item.
+        _TREE_QSS = (
+            f'QTreeView {{ background: {BG_DARK}; color: {TEXT_COLOR}; '
+            f'font-family: monospace; font-size: 8pt; border: none; '
+            f'gridline-color: {SEP_COLOR}; '
+            f'show-decoration-selected: 1; }}'
+            f'QTreeView::item {{ padding: 2px 4px; }}'
+            f'QTreeView::item:selected {{ background: {BG_PANEL}; color: {GOLD}; }}'
+            f'QHeaderView::section {{ background: {BG_PANEL}; color: {DIM_COLOR}; '
+            f'font-size: 8pt; font-weight: bold; border: none; '
+            f'border-right: 1px solid {SEP_COLOR}; border-bottom: 2px solid {GOLD}; '
+            f'padding: 4px 6px; }}'
+        )
+        self._ledger_table = QTreeView()
+        self._ledger_table.setModel(self._ledger_model)
+        self._ledger_table.setStyleSheet(_TREE_QSS)
+        self._ledger_table.setUniformRowHeights(True)
+        self._ledger_table.setAnimated(False)
+        self._ledger_table.setAlternatingRowColors(False)
+        self._ledger_table.setSelectionBehavior(QTreeView.SelectRows)
+        self._ledger_table.setSelectionMode(QTreeView.SingleSelection)
+        self._ledger_table.setEditTriggers(QTreeView.NoEditTriggers)
+        self._ledger_table.setExpandsOnDoubleClick(True)
+        self._ledger_table.setRootIsDecorated(True)
+        self._ledger_table.setIndentation(16)
+        self._ledger_table.header().setVisible(True)
+        self._ledger_table.header().setDefaultSectionSize(80)
+        lhdr = self._ledger_table.header()
+        lhdr.resizeSection(_LC_ALLOC_SELF,  70)
+        lhdr.resizeSection(_LC_ALLOC_INCL,  160)   # wider for bar
+        lhdr.resizeSection(_LC_OUTSTANDING, 100)
+        lhdr.resizeSection(_LC_RELEASED,    80)
+        lhdr.resizeSection(_LC_ALLOCS,      55)
+        lhdr.setSectionResizeMode(_LC_CHAIN, QHeaderView.Stretch)
+        self._ledger_table.selectionModel().currentChanged.connect(
+            self._on_ledger_row_selected)
+        tree_vbox.addWidget(self._ledger_table, stretch=1)
+        ledger_splitter.addWidget(tree_container)
+
+        detail_container = QWidget()
+        detail_container.setStyleSheet(f'background: {BG_DARK};')
+        detail_vbox = QVBoxLayout(detail_container)
+        detail_vbox.setContentsMargins(0, 0, 0, 0)
+        detail_vbox.setSpacing(2)
+        detail_hdr = QLabel('  \U0001f4cc  Node Detail  (select a row above)')
+        detail_hdr.setStyleSheet(
+            f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
+            f'background: {BG_HEADER}; padding: 4px 6px;')
+        detail_vbox.addWidget(detail_hdr)
+        self._ledger_detail = QTextEdit()
+        self._ledger_detail.setReadOnly(True)
+        self._ledger_detail.setStyleSheet(
+            f'background: {BG_PANEL}; color: {_INFO_TEXT}; '
+            f'font-family: monospace; font-size: 9pt; border: none; padding: 6px;')
+        self._ledger_detail.setPlaceholderText(
+            'Select a row in the Call-Chain tree to see allocation/deallocation details.\n\n'
+            'Columns:\n'
+            '  Alloc\u2193       \u2014 bytes allocated through this call path (inclusive)\n'
+            '  Freed        \u2014 bytes of those allocations later released (inclusive)\n'
+            '  OUTSTANDING  \u2014 bytes still held (Alloc \u2212 Freed, \u26a0 = leak risk)\n'
+            '  Released     \u2014 bytes this function released via k_free (any owner)\n'
+            '  Allocs       \u2014 number of k_malloc calls (inclusive)')
+        detail_vbox.addWidget(self._ledger_detail, stretch=1)
+        ledger_splitter.addWidget(detail_container)
+
+        ledger_splitter.setSizes([500, 200])
+        ledger_vbox.addWidget(ledger_splitter, stretch=1)
+
+        # Fix 5D: companion flat table — "Top Allocation Sites" across all threads
+        top_sites_container = QWidget()
+        top_sites_container.setStyleSheet(f'background: {BG_DARK};')
+        ts_vbox = QVBoxLayout(top_sites_container)
+        ts_vbox.setContentsMargins(0, 0, 0, 0)
+        ts_vbox.setSpacing(2)
+        ts_hdr = QLabel(
+            '  \U0001f4ca  Top Allocation Sites  '
+            '(aggregated across all threads, sorted by outstanding bytes)')
+        ts_hdr.setStyleSheet(
+            f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
+            f'background: {BG_HEADER}; padding: 4px 6px;')
+        ts_vbox.addWidget(ts_hdr)
+        self._top_sites_model = _TopSitesModel(self)
+        self._top_sites_table = QTableView()
+        self._top_sites_table.setModel(self._top_sites_model)
+        self._top_sites_table.setStyleSheet(_TABLE_QSS)
+        self._top_sites_table.setSortingEnabled(True)
+        self._top_sites_table.setAlternatingRowColors(False)
+        self._top_sites_table.setSelectionBehavior(QTableView.SelectRows)
+        self._top_sites_table.setSelectionMode(QTableView.SingleSelection)
+        self._top_sites_table.setEditTriggers(QTableView.NoEditTriggers)
+        self._top_sites_table.verticalHeader().setVisible(False)
+        self._top_sites_table.verticalHeader().setDefaultSectionSize(20)
+        ts_hdr_view = self._top_sites_table.horizontalHeader()
+        ts_hdr_view.resizeSection(0, 80)   # Thread
+        ts_hdr_view.resizeSection(2, 80)   # Alloc(incl)
+        ts_hdr_view.resizeSection(3, 90)   # Outstanding
+        ts_hdr_view.resizeSection(4, 55)   # Allocs
+        ts_hdr_view.setSectionResizeMode(1, QHeaderView.Stretch)  # Function
+        ts_vbox.addWidget(self._top_sites_table, stretch=1)
+        ledger_vbox.addWidget(top_sites_container)
+        ledger_vbox.setStretch(ledger_vbox.count() - 2, 3)  # tree gets 3x height
+        ledger_vbox.setStretch(ledger_vbox.count() - 1, 1)  # flat table gets 1x
+
+        self._tabs.addTab(ledger_tab, '\U0001f333  Call-Chain Ledger')
+
+        # Ledger state (built lazily on first activation)
+        self._ledger = None
+
+        # ── Tab 4: Thread Profiling & CPU Flame Graph ─────────────────────
         combined_tab = QWidget()
         combined_tab.setStyleSheet(f'background: {BG_DARK};')
         combined_vbox = QVBoxLayout(combined_tab)
@@ -1165,6 +1664,7 @@ class HeapProfilerPanel(QWidget):
             if self._mode == 'post_process':
                 self._build_flamegraph()
                 self._build_cpu_flamegraph()
+                self._build_ledger()
 
     def _collect_all_pcs(self) -> List[int]:
         """Collect all unique non-zero PCs from allocation records and CPU samples.
@@ -1208,6 +1708,7 @@ class HeapProfilerPanel(QWidget):
             return
         cache: Dict[int, str] = self._symbol_worker.get_result()
         self._resolver.populate_cache(cache)
+        self._hier_cache = {}   # invalidate: symbol names changed
         # Populate resolved_frames for every record
         for rec in self._all_records:
             rec.resolved_frames = [
@@ -1221,11 +1722,64 @@ class HeapProfilerPanel(QWidget):
         if self._mode == 'post_process':
             self._build_flamegraph()
             self._build_cpu_flamegraph()
+            self._build_ledger()
         idx = self._table.currentIndex()
         if idx.isValid():
             self._on_row_selected(idx, idx)
 
     # ── Private — record building ──────────────────────────────────────────
+
+
+    def _build_thread_hierarchy(self, tid: int) -> list:
+        """Build an aggregated 5-level call hierarchy for a thread.
+
+        Reuses _build_flame_tree() on the subset of AllocRecords belonging to
+        this thread, then walks the dominant path (highest total_bytes child at
+        each level) up to MAX_LEVELS deep.
+
+        Returns a list of dicts, one per level (outermost first):
+            [{'level': int, 'name': str, 'own_bytes': int,
+              'total_bytes': int, 'count': int}, ...]
+
+        Results are cached by tid and invalidated when records or symbols change.
+        """
+        MAX_LEVELS = 5
+
+        if tid in self._hier_cache:
+            return self._hier_cache[tid]
+
+        records = [r for r in self._all_records if r.tid == tid]
+        if not records:
+            self._hier_cache[tid] = []
+            return []
+
+        root = _build_flame_tree(records, self._resolver)
+
+        # Walk the dominant path, skipping the synthetic root (pc=0)
+        levels = []
+        node = root
+        depth = 0
+
+        while node.pc == 0 and node.children:
+            node = max(node.children.values(), key=lambda n: n.total_bytes)
+
+        while node is not None and depth < MAX_LEVELS:
+            own = node.total_bytes - sum(c.total_bytes for c in node.children.values())
+            levels.append({
+                'level':       depth + 1,
+                'name':        self._resolver.resolve(node.pc) if node.pc != 0 else node.name,
+                'own_bytes':   own,
+                'total_bytes': node.total_bytes,
+                'count':       node.count,
+            })
+            depth += 1
+            if node.children:
+                node = max(node.children.values(), key=lambda n: n.total_bytes)
+            else:
+                break
+
+        self._hier_cache[tid] = levels
+        return levels
 
     def _build_records(self) -> None:
         if self._trace_data is None:
@@ -1245,22 +1799,68 @@ class HeapProfilerPanel(QWidget):
             return td.thread_name_map.get(idx, f'tid_0x{tid:08x}') \
                    if idx is not None else f'tid_0x{tid:08x}'
 
-        ptr_to_alloc: Dict[int, tuple] = {}
         seq_to_alloc: Dict[int, tuple] = {}
 
-        alloc_evs = sorted(td.thread_heap_alloc_events, key=lambda e: e[0])
-        seq_evs   = sorted(td.events.get('perf_heap_alloc_seq', []), key=lambda e: e[0])
+        # ── Fix 1 + Blocker 3: use seq-bound events for order-independent join ──
+        #
+        # New firmware emits three seq-bound events per allocation:
+        #   perf_heap_alloc_seq(seq, ptr)   — seq → ptr
+        #   perf_heap_alloc_sz (seq, size)  — seq → size  (Blocker 3 fix)
+        #   perf_heap_alloc_tid(seq, tid)   — seq → tid   (Fix 1: SMP race fix)
+        #
+        # When all three are present, every field is bound to seq in the probe's
+        # own arguments — no positional zip needed, immune to SMP interleaving.
+        # Falls back gracefully for old traces that lack one or both events.
+        seq_sizes = td.seq_to_size   # {seq: size} — empty for old traces
+        seq_tids  = td.seq_to_tid    # {seq: tid}  — empty for old traces
 
-        seq_idx = 0
-        for ts, tid, size in alloc_evs:
-            while seq_idx < len(seq_evs) and seq_evs[seq_idx][0] < ts - 0.001:
-                seq_idx += 1
-            if seq_idx < len(seq_evs):
-                seq_ts, seq_packed, ptr = seq_evs[seq_idx]
-                seq = seq_packed & 0x00FFFFFF
-                seq_to_alloc[seq] = (ts, tid & 0xFFFFFFFF, size)
-                ptr_to_alloc[ptr & 0xFFFFFFFF] = (tid & 0xFFFFFFFF, size, ts)
-                seq_idx += 1
+        if seq_sizes and seq_tids:
+            # ── Fully seq-bound path (new firmware) ──────────────────────────
+            # All three fields come from seq-keyed events.  The alloc event
+            # stream is only needed for the timestamp.
+            alloc_evs = sorted(td.thread_heap_alloc_events, key=lambda e: e[0])
+            seq_evs   = sorted(td.events.get('perf_heap_alloc_seq', []), key=lambda e: e[0])
+            seq_idx = 0
+            for ts, _tid_unused, _size_unused in alloc_evs:
+                while seq_idx < len(seq_evs) and seq_evs[seq_idx][0] < ts - 0.001:
+                    seq_idx += 1
+                if seq_idx < len(seq_evs):
+                    seq_ts, seq_packed, ptr = seq_evs[seq_idx]
+                    seq  = seq_packed & 0x00FFFFFF
+                    size = seq_sizes.get(seq, _size_unused)
+                    tid  = seq_tids.get(seq, _tid_unused & 0xFFFFFFFF)
+                    seq_to_alloc[seq] = (ts, tid, size)
+                    seq_idx += 1
+
+        elif seq_sizes:
+            # ── Partial fix (Blocker 3 only, no Fix 1) ───────────────────────
+            # Size is exact; tid still comes from the positional zip.
+            alloc_evs = sorted(td.thread_heap_alloc_events, key=lambda e: e[0])
+            seq_evs   = sorted(td.events.get('perf_heap_alloc_seq', []), key=lambda e: e[0])
+            seq_idx = 0
+            for ts, tid, _size_unused in alloc_evs:
+                while seq_idx < len(seq_evs) and seq_evs[seq_idx][0] < ts - 0.001:
+                    seq_idx += 1
+                if seq_idx < len(seq_evs):
+                    seq_ts, seq_packed, ptr = seq_evs[seq_idx]
+                    seq  = seq_packed & 0x00FFFFFF
+                    size = seq_sizes.get(seq, _size_unused)
+                    seq_to_alloc[seq] = (ts, tid & 0xFFFFFFFF, size)
+                    seq_idx += 1
+
+        else:
+            # ── Legacy path (old traces without seq-bound events) ─────────────
+            alloc_evs = sorted(td.thread_heap_alloc_events, key=lambda e: e[0])
+            seq_evs   = sorted(td.events.get('perf_heap_alloc_seq', []), key=lambda e: e[0])
+            seq_idx = 0
+            for ts, tid, size in alloc_evs:
+                while seq_idx < len(seq_evs) and seq_evs[seq_idx][0] < ts - 0.001:
+                    seq_idx += 1
+                if seq_idx < len(seq_evs):
+                    seq_ts, seq_packed, ptr = seq_evs[seq_idx]
+                    seq = seq_packed & 0x00FFFFFF
+                    seq_to_alloc[seq] = (ts, tid & 0xFFFFFFFF, size)
+                    seq_idx += 1
 
         records = []
         for seq, frames in td.alloc_callstacks.items():
@@ -1275,37 +1875,56 @@ class HeapProfilerPanel(QWidget):
                 leaked=False
             ))
 
-        # Compute leaked status
-        alloc_by_tid: Dict[int, int] = defaultdict(int)
-        free_by_tid:  Dict[int, int] = defaultdict(int)
-        for ts_ev, tid_ev, size_ev in td.thread_heap_alloc_events:
-            alloc_by_tid[tid_ev & 0xFFFFFFFF] += size_ev
-        for ts_ev, tid_ev, size_ev in td.thread_heap_free_events:
-            if size_ev > 0:
-                free_by_tid[tid_ev & 0xFFFFFFFF] += size_ev
-
-        leaked_tids = {
-            tid_k for tid_k, alloc_total in alloc_by_tid.items()
-            if max(0, alloc_total - free_by_tid.get(tid_k, 0)) > 0
-        }
-
-        if leaked_tids:
-            by_tid_recs: Dict[int, list] = defaultdict(list)
+        # ── Compute leaked status ─────────────────────────────────────────────
+        # Two paths:
+        #   Exact (new firmware): use perf_heap_free_ev seq-based pairing.
+        #     An allocation is leaked iff its seq never appears in a free event.
+        #     This is O(N) and 100% accurate.
+        #   Heuristic (old firmware): per-thread alloc-total minus free-total,
+        #     then mark the newest allocations as leaked.  Less accurate but
+        #     backward compatible.
+        if td.has_free_attribution():
+            # Exact path: build set of freed seqs from perf_heap_free_ev
+            _SEQ_NONE_VAL = 0x00FFFFFF
+            freed_seqs = {
+                seq for (_, seq, _, _) in td.free_site_events
+                if seq != _SEQ_NONE_VAL
+            }
             for rec in records:
-                by_tid_recs[rec.tid].append(rec)
-            for tid_k in leaked_tids:
-                outstanding = max(0, alloc_by_tid[tid_k] - free_by_tid.get(tid_k, 0))
-                tid_recs = sorted(by_tid_recs.get(tid_k, []),
-                                  key=lambda r: r.ts, reverse=True)
-                remaining = outstanding
-                for rec in tid_recs:
-                    if remaining <= 0:
-                        break
-                    rec.leaked = True
-                    remaining -= rec.size
+                rec.leaked = rec.seq not in freed_seqs
+        else:
+            # Heuristic path (backward compatible with old traces)
+            alloc_by_tid: Dict[int, int] = defaultdict(int)
+            free_by_tid:  Dict[int, int] = defaultdict(int)
+            for ts_ev, tid_ev, size_ev in td.thread_heap_alloc_events:
+                alloc_by_tid[tid_ev & 0xFFFFFFFF] += size_ev
+            for ts_ev, tid_ev, size_ev in td.thread_heap_free_events:
+                if size_ev > 0:
+                    free_by_tid[tid_ev & 0xFFFFFFFF] += size_ev
+
+            leaked_tids = {
+                tid_k for tid_k, alloc_total in alloc_by_tid.items()
+                if max(0, alloc_total - free_by_tid.get(tid_k, 0)) > 0
+            }
+
+            if leaked_tids:
+                by_tid_recs: Dict[int, list] = defaultdict(list)
+                for rec in records:
+                    by_tid_recs[rec.tid].append(rec)
+                for tid_k in leaked_tids:
+                    outstanding = max(0, alloc_by_tid[tid_k] - free_by_tid.get(tid_k, 0))
+                    tid_recs = sorted(by_tid_recs.get(tid_k, []),
+                                      key=lambda r: r.ts, reverse=True)
+                    remaining = outstanding
+                    for rec in tid_recs:
+                        if remaining <= 0:
+                            break
+                        rec.leaked = True
+                        remaining -= rec.size
 
         records.sort(key=lambda r: r.ts)
         self._all_records = records
+        self._hier_cache  = {}   # invalidate on new records
         self._model.load(records)
 
     def _update_stats(self) -> None:
@@ -1533,6 +2152,50 @@ class HeapProfilerPanel(QWidget):
   </table>
 </div>"""
 
+
+        # ── Section B: Aggregated per-thread call hierarchy ──────────────────
+        hier = self._build_thread_hierarchy(rec.tid)
+        if hier:
+            html += (
+                "<div style='margin-bottom:14px;'>"
+                f"<span style='color:{CG};font-weight:bold;'>"
+                f"Call Hierarchy &mdash; {_e(rec.tid_name)}"
+                "</span>"
+                f"<span style='color:{CD};font-size:8pt;'>"
+                "&nbsp;(aggregated across all allocations for this thread)"
+                "</span><br><br>"
+                "<table style='border-collapse:collapse;margin-left:10px;width:100%;'>"
+                f"<tr style='background:{CH};'>"
+                f"<td style='color:{CD};padding:3px 10px;font-size:8pt;'>Level</td>"
+                f"<td style='color:{CD};padding:3px 10px;font-size:8pt;'>Function</td>"
+                f"<td style='color:{CD};padding:3px 10px;font-size:8pt;'>Own</td>"
+                f"<td style='color:{CD};padding:3px 10px;font-size:8pt;'>Total</td>"
+                f"<td style='color:{CD};padding:3px 10px;font-size:8pt;'>Allocs</td>"
+                "</tr>"
+            )
+            for entry in hier:
+                lvl    = entry['level']
+                fname  = entry['name']
+                own    = entry['own_bytes']
+                tot    = entry['total_bytes']
+                cnt    = entry['count']
+                prefix    = '&nbsp;&nbsp;&nbsp;&nbsp;' * (lvl - 1)
+                connector = '&#9492;&#9472;&nbsp;' if lvl > 1 else ''
+                fc     = CR if own > 0 else CD
+                bg     = CR0 if lvl == 1 else (CR1 if lvl % 2 == 0 else CR2)
+                own_str = _fmt_bytes(own) if own > 0 else f"<span style='color:{CD}'>&#8212;</span>"
+                html += (
+                    f"<tr style='background:{bg};'>"
+                    f"<td style='color:{CD};padding:4px 10px;white-space:nowrap;'>L{lvl}</td>"
+                    f"<td style='color:{fc};padding:4px 10px;'>{prefix}{connector}{_e(fname)}</td>"
+                    f"<td style='color:{CGR};padding:4px 10px;white-space:nowrap;'>{own_str}</td>"
+                    f"<td style='color:{CB};padding:4px 10px;white-space:nowrap;'>{_e(_fmt_bytes(tot))}</td>"
+                    f"<td style='color:{CD};padding:4px 10px;'>{cnt}</td>"
+                    "</tr>"
+                )
+            html += "</table></div>"
+
+        # ── Section A: This allocation's exact call chain ─────────────────────
         if not rec.frames:
             html += f"""
 <div style='color:{CD};padding:8px;'>
@@ -1899,3 +2562,261 @@ class HeapProfilerPanel(QWidget):
             f'{node.total_bytes} samples ({pct:.1f}%)  \u00b7  '
             f'PC: 0x{node.pc:08x}  \u00b7  '
             f'{"click to zoom in" if node.children else "leaf node (preemption point)"}')
+
+    # ── Private — Call-Chain Memory Ledger (Tab 3) ────────────────────────
+
+    def _build_ledger(self) -> None:
+        """Build the CallChainLedger from current records and trace data.
+
+        Called once after records are built (and again after symbol resolution
+        so node names are updated with symbol-keyed aggregation).
+        Populates the thread combo and refreshes the tree.
+        """
+        if self._trace_data is None or not self._all_records:
+            self._ledger_stats_lbl.setText('No allocation data')
+            return
+
+        # Build {tid → thread_name} from TraceData so per-thread root nodes
+        # display the real thread name instead of the hex placeholder.
+        td = self._trace_data
+        tid_to_idx = td._build_tid_to_idx()   # {tid → probe_idx}
+        tid_names: Dict[int, str] = {}
+        for tid, idx in tid_to_idx.items():
+            name = td.thread_name_map.get(idx)
+            if name and not name.startswith('thread_'):
+                tid_names[tid] = name
+        # Fallback: native scheduler events carry thread names too
+        native = td.events.get('_native_tid_to_name', {})
+        for tid, name in native.items():
+            if tid not in tid_names and name:
+                tid_names[tid] = name
+
+        # Pass the resolver so children are keyed by resolved function name
+        # (symbol-keyed aggregation — merges duplicate call-site rows).
+        # Option B: always rebuild with resolver after symbol resolution.
+        self._ledger = build_ledger_from_trace(
+            self._all_records, self._trace_data,
+            resolver=self._resolver if self._resolver.elf_path else None,
+            tid_names=tid_names)
+
+        # Show/hide banners
+        ovf = self._ledger.shadow_overflow_count
+        if ovf > 0:
+            self._ledger_ovf_banner.setText(
+                f'\u26a0  Shadow table overflow: {ovf} allocations untracked '
+                f'(ledger integrity reduced).  Increase ZT_HEAP_SHADOW_SIZE in firmware.')
+            self._ledger_ovf_banner.setVisible(True)
+        else:
+            self._ledger_ovf_banner.setVisible(False)
+
+        self._ledger_mode_banner.setVisible(not self._ledger.has_free_attribution)
+
+        # Populate thread combo
+        self._ledger_thread_combo.blockSignals(True)
+        self._ledger_thread_combo.clear()
+        self._ledger_thread_combo.addItem('All threads', userData=None)
+
+        td = self._trace_data
+        tid_to_idx = td._build_tid_to_idx()
+
+        def _tid_name(tid: int) -> str:
+            idx = tid_to_idx.get(tid)
+            return td.thread_name_map.get(idx, f'tid_0x{tid:08x}') \
+                   if idx is not None else f'tid_0x{tid:08x}'
+
+        for tid in sorted(self._ledger.all_thread_tids()):
+            root = self._ledger.root_for_thread(tid)
+            alloc_total = root.alloc_incl if root else 0
+            name = _tid_name(tid)
+            self._ledger_thread_combo.addItem(
+                f'{name}  ({_fmt_bytes(alloc_total)})', userData=tid)
+        self._ledger_thread_combo.blockSignals(False)
+
+        # Stats
+        total_alloc = sum(
+            (self._ledger.root_for_thread(t).alloc_incl or 0)
+            for t in self._ledger.all_thread_tids()
+        )
+        n_threads = len(self._ledger.all_thread_tids())
+        attr_mode = 'owner+releaser' if self._ledger.has_free_attribution else 'owner only'
+        self._ledger_stats_lbl.setText(
+            f'{len(self._all_records):,} allocs  \u00b7  '
+            f'{_fmt_bytes(total_alloc)} total  \u00b7  '
+            f'{n_threads} threads  \u00b7  {attr_mode}')
+
+        self._refresh_ledger_tree()
+
+    def _refresh_ledger_tree(self) -> None:
+        """Reload the ledger tree model for the currently selected thread.
+
+        Per-thread root nodes are always level 0 so the user can see which
+        thread owns which allocations.  Top-level functions are level 1.
+        """
+        if self._ledger is None:
+            return
+
+        selected_tid = self._ledger_thread_combo.currentData()
+        show_only  = self._ledger_outstanding_only.isChecked()
+        min_bytes  = self._ledger_noise_combo.currentData() or 0   # Fix 5E
+
+        if selected_tid is None:
+            # All threads: one thread-root node per thread at level 0
+            top_nodes = []
+            for tid in sorted(self._ledger.all_thread_tids()):
+                root = self._ledger.root_for_thread(tid)
+                if root:
+                    top_nodes.append(root)
+        else:
+            # Single thread: the thread root is the single level-0 item
+            root = self._ledger.root_for_thread(selected_tid)
+            top_nodes = [root] if root else []
+
+        self._ledger_model.load(top_nodes, show_only_outstanding=show_only,
+                                min_bytes=min_bytes)
+        self._ledger_detail.clear()
+
+        # Auto-expand thread roots and their first level of children
+        for row in range(self._ledger_model.rowCount()):
+            idx = self._ledger_model.index(row, 0)
+            self._ledger_table.expand(idx)
+
+        # Fix 5D: refresh companion flat table
+        self._build_top_sites()
+
+    def _build_top_sites(self) -> None:
+        """Populate the Top Allocation Sites flat table (Fix 5D).
+
+        Walks all thread roots, collects every leaf node (alloc_self > 0),
+        and sorts by outstanding_incl descending.  Thread name is derived
+        from the root node's label.
+        """
+        if self._ledger is None:
+            self._top_sites_model.load([])
+            return
+
+        rows = []
+        for tid in sorted(self._ledger.all_thread_tids()):
+            root = self._ledger.root_for_thread(tid)
+            if root is None:
+                continue
+            thread_name = root.name   # already resolved by _build_ledger
+
+            # DFS to collect all nodes with alloc_self > 0
+            stack = list(root.children.values())
+            while stack:
+                node = stack.pop()
+                if node.alloc_self > 0:
+                    func_name = (self._resolver.resolve(node.pc)
+                                 if node.pc != 0 else node.name)
+                    # Strip location suffix for brevity
+                    if '  (' in func_name:
+                        func_name = func_name[:func_name.index('  (')].strip()
+                    rows.append((
+                        thread_name,
+                        func_name,
+                        node.alloc_incl,
+                        node.outstanding_incl,
+                        node.alloc_cnt_incl,
+                    ))
+                stack.extend(node.children.values())
+
+        # Sort by outstanding descending, then alloc descending
+        rows.sort(key=lambda r: (-r[3], -r[2]))
+        self._top_sites_model.load(rows[:50])   # cap at 50 rows
+
+    def _on_ledger_thread_changed(self, index: int) -> None:
+        self._refresh_ledger_tree()
+
+    def _on_ledger_row_selected(self, current, previous) -> None:
+        """Show node detail when a row is selected in the ledger tree."""
+        if not current.isValid():
+            self._ledger_detail.clear()
+            return
+        # Use column 0 index to get the node (column doesn't matter for internalPointer)
+        col0 = self._ledger_model.index(current.row(), 0, current.parent())
+        node = self._ledger_model.get_node_from_index(col0)
+        if node is None:
+            self._ledger_detail.clear()
+            return
+        self._show_ledger_node_detail(node)
+
+    def _show_ledger_node_detail(self, node: LedgerNode) -> None:
+        """Render the detail panel for a selected LedgerNode.
+
+        Fix 5F: breadcrumb path (walk up parent chain).
+        Fix 5G: contributing-PC list (node.pcs).
+        """
+        name = self._resolver.resolve(node.pc) if node.pc != 0 else node.name
+
+        # Fix 5F: breadcrumb — walk up to root and build path string
+        breadcrumb_parts = []
+        cur = node
+        while cur is not None:
+            if cur.pc == 0:
+                breadcrumb_parts.append(cur.name)
+            else:
+                n = (self._resolver.resolve(cur.pc)
+                     if self._resolver else cur.name)
+                if '  (' in n:
+                    n = n[:n.index('  (')].strip()
+                breadcrumb_parts.append(n)
+            cur = cur.parent
+        breadcrumb_parts.reverse()
+        breadcrumb = '  ▸  '.join(breadcrumb_parts)
+
+        lines = [
+            f'Function  : {name}',
+            f'PC        : 0x{node.pc:08x}',
+            f'Path      : {breadcrumb}',
+            '',
+        ]
+
+        # Fix 5G: contributing-PC list (symbol-keyed aggregation may merge call-sites)
+        if node.pcs and len(node.pcs) > 1:
+            lines += ['── Contributing call-site PCs (symbol-keyed aggregation) ────────']
+            for pc in sorted(node.pcs):
+                lines.append(f'  0x{pc:08x}')
+            lines.append('')
+
+        lines += [
+            '── Owner View (allocations made at this call path) ──────────────',
+            f'  Allocated (self)  : {_fmt_bytes(node.alloc_self)}'
+            f'  ({node.alloc_cnt_self} alloc{"s" if node.alloc_cnt_self != 1 else ""})',
+            f'  Allocated (incl)  : {_fmt_bytes(node.alloc_incl)}'
+            f'  ({node.alloc_cnt_incl} allocs)',
+            f'  Freed (self)      : {_fmt_bytes(node.freed_self)}',
+            f'  Freed (incl)      : {_fmt_bytes(node.freed_incl)}',
+            f'  OUTSTANDING (self): {_fmt_bytes(node.outstanding_self)}'
+            + (' \u26a0 LEAK RISK' if node.outstanding_self > 0 else ''),
+            f'  OUTSTANDING (incl): {_fmt_bytes(node.outstanding_incl)}'
+            + (' \u26a0 LEAK RISK' if node.outstanding_incl > 0 else ''),
+        ]
+
+        if self._ledger and self._ledger.has_free_attribution:
+            lines += [
+                '',
+                '── Releaser View (bytes this function released via k_free) ──────',
+                f'  Released (self)   : {_fmt_bytes(node.released_self)}'
+                f'  ({node.released_cnt_self} free{"s" if node.released_cnt_self != 1 else ""})',
+                f'  Released (incl)   : {_fmt_bytes(node.released_incl)}'
+                f'  ({node.released_cnt_incl} frees)',
+            ]
+
+            if node.cross_frees:
+                lines += ['', '── Cross-chain frees (blocks owned by other functions) ──────────']
+                for ts, seq, freed_size, owner_node in node.cross_frees[:10]:
+                    owner_name = (self._resolver.resolve(owner_node.pc)
+                                  if owner_node.pc != 0 else owner_node.name)
+                    lines.append(
+                        f'  seq={seq:6d}  size={_fmt_bytes(freed_size):<8}'
+                        f'  t={fmt_time(ts)}  owner: {owner_name}')
+                if len(node.cross_frees) > 10:
+                    lines.append(f'  ... and {len(node.cross_frees) - 10} more')
+        else:
+            lines += [
+                '',
+                '  (Free-site attribution not available \u2014 rebuild firmware with',
+                '   updated probe to see the Releaser View)',
+            ]
+
+        self._ledger_detail.setPlainText('\n'.join(lines))

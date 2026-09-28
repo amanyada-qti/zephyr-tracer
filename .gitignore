@@ -1,0 +1,29 @@
+# West-managed repos — tracked by their own git, not ours
+zephyr/
+bootloader/
+modules/
+tools/
+zephyr_venv/
+build/
+.west/
+Zephyr-Tracer/
+zephyr-sdk-0.17.4/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Build artifacts
+*.o
+*.a
+*.elf
+*.bin
+*.hex
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+``
+~       

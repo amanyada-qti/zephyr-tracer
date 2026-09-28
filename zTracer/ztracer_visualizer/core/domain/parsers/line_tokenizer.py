@@ -136,6 +136,9 @@ def tokenize_trace_file(path: str) -> dict:
     _thread_heap_peak:   Dict[int, int]            = {}
     _alloc_callstacks:   Dict[int, List[int]]      = {}
     _seq_to_ptr:         Dict[int, int]            = {}
+    _seq_to_size:        Dict[int, int]            = {}   # seq → size (Blocker 3 fix)
+    _seq_to_tid:         Dict[int, int]            = {}   # seq → tid  (Fix 1: SMP race fix)
+    _free_events:        List[tuple]               = []   # (ts, seq, free_site_pc, flags)
 
     for line in lines:
 
@@ -269,11 +272,35 @@ def tokenize_trace_file(path: str) -> dict:
             events[name].append((ts, _tidx, _depth, _pc))
             continue
 
-        # ── 5e. Allocation-site call stacks ───────────────────────────────────
+        # ── 5f. Allocation-site call stacks ───────────────────────────────────
         if name == 'perf_heap_alloc_seq':
             _seq = arg0 & 0x00FFFFFF
             _ptr = arg1 & 0xFFFFFFFF
             _seq_to_ptr[_seq] = _ptr
+            events[name].append((ts, arg0, arg1))
+            continue
+
+        # perf_heap_alloc_sz: seq → size binding (order-independent, Blocker 3 fix).
+        # arg0 = seq (24-bit), arg1 = size in bytes.
+        # Emitted by the probe immediately after perf_heap_alloc_seq.
+        # The host uses this for a direct dict lookup instead of a
+        # timestamp-window zip, eliminating SMP-induced size↔callstack mis-pairings.
+        if name == 'perf_heap_alloc_sz':
+            _seq  = arg0 & 0x00FFFFFF
+            _size = arg1
+            _seq_to_size[_seq] = _size
+            events[name].append((ts, arg0, arg1))
+            continue
+
+        # perf_heap_alloc_tid: seq → tid binding (Fix 1 — eliminates SMP tid race).
+        # arg0 = seq (24-bit), arg1 = tid (k_current_get() at allocation time).
+        # Emitted by the probe immediately after perf_heap_alloc_sz.
+        # Allows the host to pair each call-stack with the correct thread without
+        # relying on a positional zip of two independent event streams.
+        if name == 'perf_heap_alloc_tid':
+            _seq = arg0 & 0x00FFFFFF
+            _tid = arg1 & 0xFFFFFFFF
+            _seq_to_tid[_seq] = _tid
             events[name].append((ts, arg0, arg1))
             continue
 
@@ -285,6 +312,27 @@ def tokenize_trace_file(path: str) -> dict:
             while len(frames) <= _depth:
                 frames.append(0)
             frames[_depth] = _pc
+            events[name].append((ts, arg0, arg1))
+            continue
+
+        # ── 5g. Free-site attribution (Call-Chain Memory Ledger) ──────────────
+        # perf_heap_free_ev: exact ownership pairing emitted by __wrap_k_free /
+        # __wrap_k_realloc in the probe.
+        #   arg0 = (seq & 0x00FFFFFF) | (flags << 24)
+        #          seq   = alloc sequence number of the block being freed
+        #          flags = 0 (k_free) or 1 (k_realloc old-block release)
+        #   arg1 = PC of the direct caller of k_free (free-site)
+        if name == 'perf_heap_free_ev':
+            _seq   = arg0 & 0x00FFFFFF
+            _flags = (arg0 >> 24) & 0xFF
+            _pc    = arg1 & 0xFFFFFFFF
+            _free_events.append((ts, _seq, _pc, _flags))
+            events[name].append((ts, arg0, arg1))
+            continue
+
+        # perf_heap_shadow_o: shadow table overflow diagnostic.
+        #   arg0 = cumulative overflow count, arg1 = ZT_HEAP_SHADOW_SIZE
+        if name == 'perf_heap_shadow_o':
             events[name].append((ts, arg0, arg1))
             continue
 
@@ -314,5 +362,8 @@ def tokenize_trace_file(path: str) -> dict:
     result['_thread_heap_peak']   = _thread_heap_peak
     result['_alloc_callstacks']   = _alloc_callstacks
     result['_seq_to_ptr']         = _seq_to_ptr
+    result['_seq_to_size']        = _seq_to_size   # Blocker 3 fix: seq → size
+    result['_seq_to_tid']         = _seq_to_tid    # Fix 1: seq → tid (eliminates SMP race)
+    result['_free_events']        = _free_events   # Call-Chain Ledger: free-site attribution
 
     return result

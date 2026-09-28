@@ -59,6 +59,26 @@
 #endif
 
 /* ── Emit helper ─────────────────────────────────────────────────────────── */
+/*
+ * ZT_EMIT — safe wrapper around sys_trace_named_event.
+ *
+ * CTF named_event name field is a fixed 20-byte array (CTF_MAX_STRING_LEN).
+ * The string literal passed here must be ≤ 19 chars so that the NUL
+ * terminator fits within the 20-byte struct.  sizeof("name") includes the NUL,
+ * so the compile-time check is sizeof(name) <= 20.
+ *
+ * Any name that is exactly 20 chars (sizeof = 21) overflows the struct by one
+ * byte, shifting every subsequent event in the CTF stream and causing
+ * babeltrace2 to report "No event class with ID" and abort decoding.
+ */
+#define ZT_EMIT(name, a0, a1)                                                  \
+	do {                                                                   \
+		BUILD_ASSERT(sizeof(name) <= 20,                               \
+			"CTF named_event name must be <= 19 chars + NUL: "    \
+			name);                                                 \
+		sys_trace_named_event((name), (a0), (a1));                     \
+	} while (0)
+
 static inline void emit(const char *n, uint32_t a0, uint32_t a1)
 {
 	sys_trace_named_event(n, a0, a1);
@@ -142,7 +162,7 @@ static void zt_emit_thread_name(uint32_t idx, k_tid_t tid)
  * Each extra frame adds one perf_heap_cs / perf_cs_thread CTF event.
  * Increase for deeper call chains; decrease to reduce UART bandwidth.
  */
-#define ZT_CALLSTACK_DEPTH 4U
+#define ZT_CALLSTACK_DEPTH 8U
 
 static struct {
 	k_tid_t  tid;         /* thread identity (NULL = slot free)    */
@@ -225,6 +245,7 @@ static void zt_discover_cb(const struct k_thread *thread, void *user_data)
 /* ── Forward declarations ────────────────────────────────────────────────── */
 #if defined(CONFIG_FRAME_POINTER)
 static void _zt_emit_thread_callstack(uint32_t thread_idx, k_tid_t tid);
+static void _zt_emit_shadow_ovf_if_needed(void);
 #endif
 
 /* ── Monitor thread function ─────────────────────────────────────────────── */
@@ -302,11 +323,11 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 		//}
 
 #ifdef CONFIG_HW_STACK_PROTECTION
-		emit("perf_guard_band_size",
+		emit("perf_guard_band",
 		     (uint32_t)CONFIG_MMU_PAGE_SIZE,
 		     (uint32_t)ZT_MAX_THREADS);
 #else
-		emit("perf_guard_band_size", 0U, 0U);
+		emit("perf_guard_band", 0U, 0U);
 #endif
 
 		k_thread_foreach(zt_discover_cb, NULL);
@@ -458,6 +479,11 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 			}
 #endif
 		}
+
+		/* ── 4b. Shadow table overflow diagnostic ────────────────────── */
+#if defined(CONFIG_FRAME_POINTER)
+		_zt_emit_shadow_ovf_if_needed();
+#endif
 
 		/* ── 5. System heap statistics ───────────────────────────────── */
 		uint32_t heap_used_bytes = 0U;
@@ -698,21 +724,32 @@ int ztracer_probe_mod_set_load_threshold(uint32_t threshold_x10,
  *
  * Events emitted:
  *
- *   perf_heap_tid_alloc  (named_event, id=0x62):
+ *   perf_heap_tid_alloc  (named_event):
  *     arg0 = tid_lo32   — k_current_get() at allocation time
  *     arg1 = size       — requested bytes
  *
- *   perf_heap_tid_free   (named_event, id=0x62):
+ *   perf_heap_tid_free   (named_event):
  *     arg0 = tid_lo32   — k_current_get() at free time
  *     arg1 = size       — bytes freed (looked up from shadow table)
  *
+ *   perf_heap_free_ev    (named_event) — NEW: exact ownership pairing:
+ *     arg0 = (seq & 0x00FFFFFF) | (flags << 24)
+ *            seq   = alloc sequence number of the block being freed
+ *            flags = ZT_FREE_FLAG_KFREE (0) or ZT_FREE_FLAG_REALLOC (1)
+ *     arg1 = PC of the direct caller of k_free / k_realloc (free-site)
+ *     Cost: 1 event per free, no FP walk, 1 register read.
+ *
+ *   perf_heap_shadow_o (named_event) — shadow table overflow diagnostic:
+ *     arg0 = cumulative overflow count since last emission
+ *     arg1 = ZT_HEAP_SHADOW_SIZE
+ *     Emitted only when the count changes (zero cost in normal operation).
+ *
  * Shadow table:
- *   A small fixed-size table maps ptr_lo32 → size so that the free event
- *   can carry the allocation size. This allows the host to compute CURRENT
- *   outstanding bytes per thread (going up on alloc, down on free), rather
- *   than a cumulative-only view.
- *   Size: ZT_HEAP_SHADOW_SIZE entries × 8 bytes = 512 bytes overhead.
- *   If the table is full, the free event emits size=0 (graceful degradation).
+ *   Maps ptr_lo32 → {size, seq} so that the free event can carry both the
+ *   allocation size and the sequence number for exact ownership pairing.
+ *   Size: ZT_HEAP_SHADOW_SIZE entries × 12 bytes = 1536 bytes overhead.
+ *   On overflow: size=0 and seq=ZT_SEQ_NONE are returned; a diagnostic event
+ *   is emitted once per overflow run so the host can flag ledger integrity.
  *
  * Guards:
  *   module_running      — skip events before probe starts (UART not ready)
@@ -814,41 +851,85 @@ static inline bool _zt_heap_track_active(void)
  * 64 slots × 8 bytes = 512 bytes RAM overhead.
  * ISR-safe via k_spinlock.
  */
-#define ZT_HEAP_SHADOW_SIZE  64U
+/* Sentinel: seq value returned when a free has no matching shadow entry.
+ * 0x00FFFFFF is the maximum 24-bit seq value and is used as a sentinel
+ * because the probe wraps the counter at 0x00FFFFFF anyway.
+ */
+#define ZT_SEQ_NONE          0x00FFFFFFU
+
+/* Free-site flags packed into the upper 8 bits of perf_heap_free_ev.arg0. */
+#define ZT_FREE_FLAG_KFREE   0U   /* plain k_free() call                  */
+#define ZT_FREE_FLAG_REALLOC 1U   /* k_realloc() old-block release        */
+
+/* Shadow table: 128 slots × 12 bytes = 1536 bytes.
+ * Doubled from 64 to reduce overflow probability for workloads with many
+ * simultaneously outstanding allocations.
+ */
+#define ZT_HEAP_SHADOW_SIZE  128U
 
 static struct {
-	uint32_t ptr;   /* user pointer lo32 (0 = free slot) */
-	uint32_t size;  /* requested size in bytes            */
+	uint32_t ptr;   /* user pointer lo32 (0 = free slot)  */
+	uint32_t size;  /* requested size in bytes             */
+	uint32_t seq;   /* alloc sequence number (24-bit)      */
 } _zt_heap_shadow[ZT_HEAP_SHADOW_SIZE];
 
 static struct k_spinlock _zt_heap_lock;
 
-static void _zt_shadow_store(uint32_t ptr_lo32, uint32_t sz)
+/* Overflow counter — incremented under _zt_heap_lock (no atomic needed).
+ * Emitted as perf_heap_shadow_o when it changes, so the host can flag
+ * ledger integrity issues without spamming the trace on every overflow.
+ */
+static uint32_t _zt_shadow_overflow;
+static uint32_t _zt_shadow_overflow_last_emitted;
+
+/* Store ptr → {size, seq} in the shadow table.
+ * On overflow the entry is silently dropped; _zt_shadow_overflow is
+ * incremented so the periodic sampler can emit a diagnostic event.
+ */
+static void _zt_shadow_store(uint32_t ptr_lo32, uint32_t sz, uint32_t seq)
 {
 	k_spinlock_key_t key = k_spin_lock(&_zt_heap_lock);
+	bool stored = false;
+
 	for (uint32_t i = 0U; i < ZT_HEAP_SHADOW_SIZE; i++) {
 		if (_zt_heap_shadow[i].ptr == 0U) {
 			_zt_heap_shadow[i].ptr  = ptr_lo32;
 			_zt_heap_shadow[i].size = sz;
+			_zt_heap_shadow[i].seq  = seq;
+			stored = true;
 			break;
 		}
+	}
+	if (!stored) {
+		_zt_shadow_overflow++;
 	}
 	k_spin_unlock(&_zt_heap_lock, key);
 }
 
-static uint32_t _zt_shadow_pop(uint32_t ptr_lo32)
+/* Pop ptr from the shadow table.
+ * Returns the allocation size; writes the alloc seq to *out_seq.
+ * If not found, returns 0 and writes ZT_SEQ_NONE to *out_seq.
+ */
+static uint32_t _zt_shadow_pop(uint32_t ptr_lo32, uint32_t *out_seq)
 {
-	uint32_t sz = 0U;
+	uint32_t sz  = 0U;
+	uint32_t seq = ZT_SEQ_NONE;
 	k_spinlock_key_t key = k_spin_lock(&_zt_heap_lock);
+
 	for (uint32_t i = 0U; i < ZT_HEAP_SHADOW_SIZE; i++) {
 		if (_zt_heap_shadow[i].ptr == ptr_lo32) {
-			sz = _zt_heap_shadow[i].size;
+			sz  = _zt_heap_shadow[i].size;
+			seq = _zt_heap_shadow[i].seq;
 			_zt_heap_shadow[i].ptr  = 0U;
 			_zt_heap_shadow[i].size = 0U;
+			_zt_heap_shadow[i].seq  = 0U;
 			break;
 		}
 	}
 	k_spin_unlock(&_zt_heap_lock, key);
+	if (out_seq != NULL) {
+		*out_seq = seq;
+	}
 	return sz;
 }
 
@@ -858,17 +939,26 @@ void *__wrap_k_malloc(size_t size)
 
 	if (ptr != NULL && _zt_heap_track_active()) {
 		uint32_t ptr_lo32 = (uint32_t)(uintptr_t)ptr;
-		_zt_shadow_store(ptr_lo32, (uint32_t)size);
+
+		/* Generate seq BEFORE _zt_shadow_store so the shadow entry
+		 * carries the seq for exact ownership pairing on free.
+		 */
+		uint32_t seq = (uint32_t)atomic_inc(&_zt_alloc_seq) & 0x00FFFFFFU;
+		_zt_shadow_store(ptr_lo32, (uint32_t)size, seq);
+
 		sys_trace_named_event("perf_heap_tid_alloc",
 			(uint32_t)(uintptr_t)k_current_get(),
 			(uint32_t)size);
 
-		/* Assign sequence number and emit:
-		 *   perf_heap_alloc_seq(seq, ptr_lo32) — links seq to ptr
-		 *   perf_heap_cs(seq|depth, pc)        — call stack frames
+		/* Link seq to ptr, bind size to seq, bind tid to seq (all order-independent).
+		 * perf_heap_alloc_tid eliminates the SMP positional-zip race on the host:
+		 * the host can now look up tid directly from seq without relying on a
+		 * timestamp-window zip of two independent event streams.
 		 */
-		uint32_t seq = (uint32_t)atomic_inc(&_zt_alloc_seq) & 0x00FFFFFFU;
 		sys_trace_named_event("perf_heap_alloc_seq", seq, ptr_lo32);
+		sys_trace_named_event("perf_heap_alloc_sz",  seq, (uint32_t)size);
+		sys_trace_named_event("perf_heap_alloc_tid", seq,
+			(uint32_t)(uintptr_t)k_current_get());
 		_zt_emit_callstack(seq);
 	}
 	return ptr;
@@ -877,10 +967,27 @@ void *__wrap_k_malloc(size_t size)
 void __wrap_k_free(void *ptr)
 {
 	if (ptr != NULL && _zt_heap_track_active()) {
-		uint32_t sz = _zt_shadow_pop((uint32_t)(uintptr_t)ptr);
+		uint32_t seq = ZT_SEQ_NONE;
+		uint32_t sz  = _zt_shadow_pop((uint32_t)(uintptr_t)ptr, &seq);
+
 		sys_trace_named_event("perf_heap_tid_free",
 			(uint32_t)(uintptr_t)k_current_get(),
-			sz);   /* arg1 = size (0 if not found in shadow table) */
+			sz);
+
+		/* perf_heap_free_ev: exact ownership pairing for the Call-Chain
+		 * Memory Ledger (Tab 3 of the Heap Profiler).
+		 *
+		 * arg0 = (seq & 0x00FFFFFF) | (ZT_FREE_FLAG_KFREE << 24)
+		 *   seq = alloc sequence number of the block being freed.
+		 *         ZT_SEQ_NONE when the block was not in the shadow table
+		 *         (allocated before the probe started, or table overflow).
+		 * arg1 = PC of the direct caller of k_free (free-site attribution).
+		 *   __builtin_return_address(0) is a single register read with
+		 *   CONFIG_FRAME_POINTER=y — no FP walk, no loop, zero overhead.
+		 */
+		sys_trace_named_event("perf_heap_free_ev",
+			(seq & 0x00FFFFFFU) | (ZT_FREE_FLAG_KFREE << 24),
+			(uint32_t)(uintptr_t)__builtin_return_address(0));
 	}
 	__real_k_free(ptr);
 }
@@ -899,17 +1006,34 @@ void *__wrap_k_realloc(void *ptr, size_t size)
 	 * bypassing k_malloc/k_free entirely. We must handle it here.
 	 */
 	if (ptr != NULL && size != 0U && _zt_heap_track_active()) {
-		/* Old block freed — look up its size and emit free with size */
-		uint32_t old_sz = _zt_shadow_pop((uint32_t)(uintptr_t)ptr);
+		/* Old block freed — look up its size+seq and emit free events. */
+		uint32_t old_seq = ZT_SEQ_NONE;
+		uint32_t old_sz  = _zt_shadow_pop((uint32_t)(uintptr_t)ptr, &old_seq);
+
 		sys_trace_named_event("perf_heap_tid_free",
 			(uint32_t)(uintptr_t)k_current_get(),
 			old_sz);
-		/* New block allocated — store in shadow table and emit alloc */
+
+		/* perf_heap_free_ev for the realloc-induced release. */
+		sys_trace_named_event("perf_heap_free_ev",
+			(old_seq & 0x00FFFFFFU) | (ZT_FREE_FLAG_REALLOC << 24),
+			(uint32_t)(uintptr_t)__builtin_return_address(0));
+
+		/* New block allocated — generate seq first, then store. */
 		if (new_ptr != NULL) {
-			_zt_shadow_store((uint32_t)(uintptr_t)new_ptr, (uint32_t)size);
+			uint32_t new_seq = (uint32_t)atomic_inc(&_zt_alloc_seq)
+					   & 0x00FFFFFFU;
+			_zt_shadow_store((uint32_t)(uintptr_t)new_ptr,
+					 (uint32_t)size, new_seq);
 			sys_trace_named_event("perf_heap_tid_alloc",
 				(uint32_t)(uintptr_t)k_current_get(),
 				(uint32_t)size);
+			sys_trace_named_event("perf_heap_alloc_seq",
+				new_seq, (uint32_t)(uintptr_t)new_ptr);
+			sys_trace_named_event("perf_heap_alloc_sz",
+				new_seq, (uint32_t)size);
+			sys_trace_named_event("perf_heap_alloc_tid",
+				new_seq, (uint32_t)(uintptr_t)k_current_get());
 		}
 	}
 	return new_ptr;
@@ -962,6 +1086,24 @@ static void _zt_emit_thread_callstack(uint32_t thread_idx, k_tid_t tid)
 			(thread_idx & 0xFFFFU) | (d << 16),
 			(uint32_t)lr);
 		fp = (uint64_t *)fp[0];
+	}
+}
+
+/* Emit perf_heap_shadow_o if the overflow counter has changed since the
+ * last emission.  Called once per monitor interval from zt_monitor_fn.
+ * Zero cost when no overflow has occurred.
+ */
+static void _zt_emit_shadow_ovf_if_needed(void)
+{
+	/* Read under lock to get a consistent snapshot. */
+	k_spinlock_key_t key = k_spin_lock(&_zt_heap_lock);
+	uint32_t current = _zt_shadow_overflow;
+	k_spin_unlock(&_zt_heap_lock, key);
+
+	if (current != _zt_shadow_overflow_last_emitted) {
+		sys_trace_named_event("perf_heap_shadow_o",
+			current, ZT_HEAP_SHADOW_SIZE);
+		_zt_shadow_overflow_last_emitted = current;
 	}
 }
 

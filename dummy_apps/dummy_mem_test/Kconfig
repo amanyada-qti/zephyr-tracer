@@ -1,0 +1,21 @@
+# =============================================================================
+# dummy_mem_test/Kconfig
+# =============================================================================
+
+config DUMMY_MEM_TEST_ENABLED
+	bool "Enable dummy memory test module (A/B/C/D ledger analogy)"
+	default n
+	depends on DUMMY_APPS_ENABLED
+	help
+	  Implements the canonical A→B→C→D Call-Chain Memory Ledger analogy
+	  with a single thread (mem_test) that runs the chain exactly
+	  MEM_TEST_ITERATIONS times (default 3), then idles.
+
+	  Four built-in scenarios (selected by MEM_TEST_SCENARIO in source):
+	    1 — all p1 freed by D (clean cross-chain baseline)
+	    2 — no p1 freed (pure leak, no cross-chain)
+	    3 — iter 2 leaks (mixed: leak + cross-chain)
+	    4 — only iter 1 freed (partial cross-chain)
+
+	  Stack: 2048 B.  SYS_INIT priority: APPLICATION, 56.
+	  FOR DEMO PURPOSES ONLY — delete dummy_apps/ after demo.

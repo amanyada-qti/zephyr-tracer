@@ -22,7 +22,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 
 from core.domain.parsers.thread_state_machine import ThreadStateMachine, _parse_ts_ns
 from core.domain.models.thread_state import (
-    STATE_BLOCKED, STATE_READY, STATE_RUNNING, StateSegment,
+    STATE_BLOCKED, STATE_READY, STATE_RUNNING,
+    STATE_SLEEPING, STATE_PENDING,
+    StateSegment,
 )
 
 
@@ -86,14 +88,15 @@ class TestStateTransitions(unittest.TestCase):
         ])
         self.assertEqual(sm.states.get(1073930048), STATE_READY)
 
-    def test_k_sleep_enter_then_switched_out_sets_blocked(self):
+    def test_k_sleep_enter_then_switched_out_sets_sleeping(self):
+        """k_sleep_enter + thread_switched_out → STATE_SLEEPING (timeout block)."""
         sm = _make_sm()
         _feed(sm, [
             '[05:30:00.936201264] (+0.000189504) thread_switched_in: { cpu_id = 0, thread_id = 1073928096, prio = 5, name = "cam_isp" }',
             '[05:30:00.954116272] (+0.000190288) k_sleep_enter: { timeout = 10000 }',
             '[05:30:00.954170544] (+0.000054272) thread_switched_out: { cpu_id = 0, thread_id = 1073928096, prio = 5, name = "cam_isp" }',
         ])
-        self.assertEqual(sm.states.get(1073928096), STATE_BLOCKED)
+        self.assertEqual(sm.states.get(1073928096), STATE_SLEEPING)
 
     def test_pending_register_cleared_after_use(self):
         sm = _make_sm()
@@ -175,16 +178,17 @@ class TestAuditLog(unittest.TestCase):
         self.assertEqual(sm.audit_log[1].new_state, 'RUNNING')
 
     def test_audit_log_cause_is_blocking_event(self):
+        """k_sleep_enter produces a SLEEPING audit log entry with correct cause."""
         sm = _make_sm()
         _feed(sm, [
             '[05:30:00.936201264] (+0.000189504) thread_switched_in: { cpu_id = 0, thread_id = 1073928096, prio = 5, name = "cam_isp" }',
             '[05:30:00.954116272] (+0.000190288) k_sleep_enter: { timeout = 10000 }',
             '[05:30:00.954170544] (+0.000054272) thread_switched_out: { cpu_id = 0, thread_id = 1073928096, prio = 5, name = "cam_isp" }',
         ])
-        blocked_entry = next(
-            (t for t in sm.audit_log if t.new_state == 'BLOCKED'), None)
-        self.assertIsNotNone(blocked_entry)
-        self.assertEqual(blocked_entry.cause, 'k_sleep_enter')
+        sleeping_entry = next(
+            (t for t in sm.audit_log if t.new_state == 'SLEEPING'), None)
+        self.assertIsNotNone(sleeping_entry)
+        self.assertEqual(sleeping_entry.cause, 'k_sleep_enter')
 
     def test_audit_log_is_chronological(self):
         sm = _make_sm()
@@ -283,20 +287,20 @@ class TestRealTraceLines(unittest.TestCase):
         self.assertIn('cam_encoder', names)
         self.assertIn('cam_isp',     names)
 
-    def test_cam_isp_blocked_after_k_sleep_enter(self):
-        """cam_isp: k_sleep_enter → thread_switched_out → BLOCKED."""
+    def test_cam_isp_sleeping_after_k_sleep_enter(self):
+        """cam_isp: k_sleep_enter → thread_switched_out → STATE_SLEEPING."""
         tid = 1073928096  # cam_isp
-        self.assertEqual(self._sm.states.get(tid), STATE_BLOCKED)
+        self.assertEqual(self._sm.states.get(tid), STATE_SLEEPING)
 
-    def test_cam_encoder_blocked_after_k_sleep_enter(self):
-        """cam_encoder: k_sleep_enter → thread_switched_out → BLOCKED."""
+    def test_cam_encoder_sleeping_after_k_sleep_enter(self):
+        """cam_encoder: k_sleep_enter → thread_switched_out → STATE_SLEEPING."""
         tid = 1073927120  # cam_encoder
-        self.assertEqual(self._sm.states.get(tid), STATE_BLOCKED)
+        self.assertEqual(self._sm.states.get(tid), STATE_SLEEPING)
 
-    def test_aud_mixer_blocked_after_k_sleep_enter(self):
-        """aud_mixer: k_sleep_enter → thread_switched_out → BLOCKED."""
+    def test_aud_mixer_sleeping_after_k_sleep_enter(self):
+        """aud_mixer: k_sleep_enter → thread_switched_out → STATE_SLEEPING."""
         tid = 1073930048  # aud_mixer
-        self.assertEqual(self._sm.states.get(tid), STATE_BLOCKED)
+        self.assertEqual(self._sm.states.get(tid), STATE_SLEEPING)
 
     def test_no_overlapping_segments_for_any_thread(self):
         for tid, segs in self._sm.timelines.items():

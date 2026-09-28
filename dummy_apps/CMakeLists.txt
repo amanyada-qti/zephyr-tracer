@@ -48,3 +48,21 @@ if(CONFIG_DUMMY_SENSOR_ENABLED)
         ${CMAKE_CURRENT_SOURCE_DIR}/dummy_sensor
     )
 endif()
+
+if(CONFIG_DUMMY_SYNC_ENABLED)
+    target_sources(app PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/dummy_sync/dummy_sync.c
+    )
+    target_include_directories(app PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/dummy_sync
+    )
+endif()
+
+if(CONFIG_DUMMY_MEM_TEST_ENABLED)
+    target_sources(app PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/dummy_mem_test/dummy_mem_test.c
+    )
+    target_include_directories(app PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/dummy_mem_test
+    )
+endif()
