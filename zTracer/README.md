@@ -130,7 +130,6 @@ Two changes to Zephyr's CTF subsystem — apply once before building:
 | `perf_cpu_exec` | cpu_id | exec_delta | **Delta** exec cycles this interval (wrap-safe) |
 | `perf_cpu_total` | cpu_id | total_delta | **Delta** total cycles this interval (wrap-safe) |
 | `perf_cpu_inst` | cpu_id | inst_count | IPC proxy (QEMU: estimated; real silicon: `PMICNTR_EL0`) |
-| `perf_cpu_restart` | cpu_id | 0 | Probe restart detected — viewer resets running sum |
 | `perf_sys_util` | util% | 0 | System-wide non-idle CPU fraction |
 
 > **Note:** `perf_cpu_exec` and `perf_cpu_total` emit **per-interval deltas** (not absolute lo32 values). The viewer sums all deltas — no wrap-correction needed.
@@ -144,7 +143,9 @@ Two changes to Zephyr's CTF subsystem — apply once before building:
 | `perf_heap_alloc` | 0 | allocated_bytes | System heap current allocation |
 | `perf_heap_free` | 0 | free_bytes | System heap free bytes |
 | `perf_heap_max` | 0 | peak_bytes | System heap high-watermark |
+| `perf_heap_pool` | pool_size_bytes | 0 | Configured `CONFIG_HEAP_MEM_POOL_SIZE` (exact, every interval) |
 | `perf_slab_used/free/max` | slab_idx | blocks | Per-slab block counts |
+| `perf_slab_info` | slab_idx | num_blocks | Per-slab total capacity (every interval) |
 | `perf_ram_used` | dyn_used | heap_bytes | Dynamic RAM (heap + slabs) |
 | `perf_phys_ram` | static_used | static_free | Physical RAM from linker symbols |
 
@@ -185,19 +186,24 @@ Four quadrants + System Overview panel:
 
 ### Heap Profiler Window
 
-Three tabs (requires `CONFIG_FRAME_POINTER=y`):
+Four tabs (requires `CONFIG_FRAME_POINTER=y`):
 
 | Tab | What it shows |
 |-----|--------------|
 | **Heap Allocations** | Allocation table (address, size, thread, call stack) · Call stack panel (ARM64 FP chain resolved via `addr2line`) · Leak report (allocations without matching free) |
 | **Allocation Flamegraph** | Call-path tree weighted by allocated bytes — identifies which code paths allocate the most memory |
+| **Call-Chain Ledger** | Per-thread call-chain memory accounting — tracks alloc/free ownership and cross-chain free attribution |
 | **Thread Profiling & CPU Flame Graph** | Hot functions (inclusive + exclusive counts) · CPU flame graph showing where each thread spends its time |
 
 ---
 
 ## Demo Workload (`dummy_apps/`)
 
-Five modules simulating real embedded subsystems — for demonstration only.
+Seven modules simulating real embedded subsystems — for demonstration only.
+See **[`dummy_apps/README.md`](../dummy_apps/README.md)** for the full module reference
+(thread names, SYS_INIT priorities, scenario selectors).
+
+Enable all modules in `prj.conf`:
 
 ```
 CONFIG_DUMMY_APPS_ENABLED=y
@@ -206,6 +212,8 @@ CONFIG_DUMMY_AUDIO_ENABLED=y    # aud_decoder, aud_mixer
 CONFIG_DUMMY_NETWORK_ENABLED=y  # net_rx, net_tx
 CONFIG_DUMMY_DISPLAY_ENABLED=y  # disp_render
 CONFIG_DUMMY_SENSOR_ENABLED=y   # sns_poll, sns_proc
+CONFIG_DUMMY_SYNC_ENABLED=y     # sync_waiter, mutex_low, mutex_high
+CONFIG_DUMMY_MEM_TEST_ENABLED=y # mem_test (A/B/C/D Call-Chain Ledger test)
 ```
 
 ---
@@ -218,7 +226,7 @@ CONFIG_DUMMY_SENSOR_ENABLED=y   # sns_poll, sns_proc
 | **Zephyr SDK** | v0.17.4 |
 | **QEMU** | `sudo apt install qemu-system-arm` |
 | **babeltrace2** | `sudo apt install babeltrace2` |
-| **Python** | `pip install PySide6 matplotlib numpy` |
+| **Python** | `pip install -r ztracer_visualizer/requirements.txt` |
 | **OS** | Linux (PTY capture + babeltrace2) |
 
-> For full environment setup: see [`SETUP.md`](SETUP.md)
+> For full environment setup, see [`docs/05-developer-guide.md`](../docs/05-developer-guide.md) §2.

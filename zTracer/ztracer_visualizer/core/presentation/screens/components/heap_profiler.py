@@ -74,19 +74,68 @@ class _ElfResolver:
     (e.g. k_current_get) instead of the real outer function (z_thread_entry).
     With -i, we get all inlined frames and use the OUTERMOST one as the
     primary name, which is the actual function in the binary.
+
+    Validation:
+      - Checks ELF magic bytes (\x7fELF) before accepting a path.
+      - Distinguishes FileNotFoundError (addr2line missing), CalledProcessError
+        (not an ELF / wrong arch), and TimeoutExpired (huge ELF).
+      - Exposes last_error for the UI to surface to the user.
+      - Tracks resolved_count / total_count for a resolution-rate summary.
     """
+
+    _ELF_MAGIC = b'\x7fELF'
 
     def __init__(self, elf_path: str = ''):
         self._elf   = elf_path
         self._cache: Dict[int, str] = {}
+        self.last_error: str = ''          # last validation/resolution error
+        self.resolved_count: int = 0       # PCs resolved to a real symbol
+        self.total_count: int = 0          # total PCs attempted
 
     def set_elf(self, path: str) -> None:
-        self._elf   = path
-        self._cache = {}
+        self._elf         = path
+        self._cache       = {}
+        self.last_error   = ''
+        self.resolved_count = 0
+        self.total_count    = 0
 
     @property
     def elf_path(self) -> str:
         return self._elf
+
+    def validate(self) -> str:
+        """Return '' if the ELF looks valid, or a human-readable error string.
+
+        Checks performed (in order):
+          1. Path is non-empty and the file exists.
+          2. File starts with the ELF magic bytes (\x7fELF).
+          3. addr2line is on PATH (probe with --version).
+        """
+        if not self._elf:
+            return 'No ELF path set.'
+        if not os.path.isfile(self._elf):
+            return f'File not found: {self._elf}'
+        try:
+            with open(self._elf, 'rb') as f:
+                magic = f.read(4)
+            if magic != self._ELF_MAGIC:
+                return (f'Not an ELF file (magic bytes: {magic.hex()}).  '
+                        f'Expected 7f454c46.')
+        except OSError as e:
+            return f'Cannot read file: {e}'
+        try:
+            subprocess.check_output(
+                ['addr2line', '--version'],
+                stderr=subprocess.STDOUT, timeout=3,
+                encoding='utf-8', errors='replace')
+        except FileNotFoundError:
+            return ('addr2line not found on PATH.  '
+                    'Install binutils: sudo apt install binutils')
+        except subprocess.TimeoutExpired:
+            return 'addr2line --version timed out.'
+        except subprocess.CalledProcessError:
+            pass   # addr2line --version exits non-zero on some versions — that's fine
+        return ''
 
     def populate_cache(self, batch_result: Dict[int, str]) -> None:
         """Merge a batch-resolved cache into the local cache."""
@@ -101,13 +150,14 @@ class _ElfResolver:
             result = f'0x{pc:08x}'
             self._cache[pc] = result
             return result
+        self.total_count += 1
         try:
             out = subprocess.check_output(
                 ['addr2line', '-e', self._elf, '-f', '-C', '-i', f'0x{pc:08x}'],
-                stderr=subprocess.DEVNULL, timeout=5,
+                stderr=subprocess.PIPE, timeout=5,
                 encoding='utf-8', errors='replace'
-            ).strip()
-            lines = out.splitlines()
+            )
+            lines = out.strip().splitlines()
             pairs = []
             for i in range(0, len(lines) - 1, 2):
                 fn  = lines[i].strip()
@@ -130,13 +180,40 @@ class _ElfResolver:
                         result = f'{outer_func}  [via {inner_func}]'
                 else:
                     result = f'{outer_func}  ({outer_loc})' if outer_loc else outer_func
-        except Exception:
+                self.resolved_count += 1
+        except FileNotFoundError:
+            self.last_error = ('addr2line not found on PATH.  '
+                               'Install binutils: sudo apt install binutils')
+            result = f'0x{pc:08x}'
+        except subprocess.TimeoutExpired:
+            self.last_error = (f'addr2line timed out resolving 0x{pc:08x}.  '
+                               f'ELF may be very large or on a slow filesystem.')
+            result = f'0x{pc:08x}'
+        except subprocess.CalledProcessError as e:
+            stderr_msg = (e.stderr or '').strip()
+            self.last_error = (f'addr2line error for 0x{pc:08x}: {stderr_msg}'
+                               if stderr_msg else
+                               f'addr2line returned exit code {e.returncode} '
+                               f'for 0x{pc:08x}.  Wrong ELF architecture?')
+            result = f'0x{pc:08x}'
+        except Exception as e:
+            self.last_error = f'Unexpected error resolving 0x{pc:08x}: {e}'
             result = f'0x{pc:08x}'
         self._cache[pc] = result
         return result
 
     def resolve_batch(self, pcs: List[int]) -> List[str]:
         return [self.resolve(pc) for pc in pcs]
+
+    def resolution_summary(self) -> str:
+        """Return a human-readable resolution rate string for the UI."""
+        if self.total_count == 0:
+            return ''
+        pct = self.resolved_count * 100 // self.total_count
+        summary = f'{self.resolved_count}/{self.total_count} PCs resolved ({pct}%)'
+        if self.last_error:
+            summary += f'  ⚠ {self.last_error}'
+        return summary
 
 
 # ── Allocation record ─────────────────────────────────────────────────────────
@@ -462,7 +539,7 @@ class _FlamegraphWidget(QWidget):
             p.setFont(QFont('monospace', 9))
             p.drawText(self.rect(), Qt.AlignCenter,
                        'No allocation data\n'
-                       'Load a trace with CONFIG_ZTRACER_HEAP_CALLSTACK=y\n'
+                       'Load a trace with CONFIG_FRAME_POINTER=y\n'
                        'then click "Resolve Symbols"')
             return
 
@@ -908,6 +985,93 @@ class _LedgerTreeModel(QAbstractItemModel):
 
 # ── Top Allocation Sites flat table (Fix 5D) ─────────────────────────────────
 
+# ── Hot Functions table model ─────────────────────────────────────────────────
+
+_HF_COLS = ['Rank', 'Function', 'Samples', '% Time', 'Load', 'PC']
+_HF_RANK, _HF_FUNC, _HF_SAMPLES, _HF_PCT, _HF_LOAD, _HF_PC = range(6)
+_HF_SORT_ROLE = Qt.UserRole + 40
+
+
+class _HotFunctionsModel(QAbstractTableModel):
+    """Sortable table model for the Hot Functions panel (Tab 4 left side).
+
+    Each row = one application-level function, aggregated across all CPU
+    call-stack samples for the selected thread.
+
+    Columns: Rank, Function, Samples (count), % Time, Load (bar), PC (hex).
+    Numeric columns use _HF_SORT_ROLE for correct numeric sort order.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # [(rank, func_name, count, pct, bar_str, pc_hex)]
+        self._rows: list = []
+        self._max_count: int = 1
+
+    def load(self, rows: list, max_count: int) -> None:
+        self.beginResetModel()
+        self._rows = rows
+        self._max_count = max(max_count, 1)
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return len(_HF_COLS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return _HF_COLS[section]
+        if orientation == Qt.Horizontal and role == Qt.ToolTipRole:
+            tips = [
+                'Rank by sample count',
+                'Function name (application functions only; kernel noise filtered)',
+                'Number of CPU call-stack samples containing this function',
+                'Percentage of total samples',
+                'Visual load bar',
+                'Representative PC address (first occurrence)',
+            ]
+            return tips[section] if section < len(tips) else None
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or index.row() >= len(self._rows):
+            return None
+        rank, func, count, pct, bar, pc_hex = self._rows[index.row()]
+        col = index.column()
+
+        if role == Qt.DisplayRole:
+            if col == _HF_RANK:    return f'#{rank}'
+            if col == _HF_FUNC:    return func
+            if col == _HF_SAMPLES: return str(count)
+            if col == _HF_PCT:     return f'{pct:.1f}%'
+            if col == _HF_LOAD:    return bar
+            if col == _HF_PC:      return pc_hex
+
+        if role == Qt.ForegroundRole:
+            if col == _HF_FUNC:    return QBrush(QColor('#58a6ff'))   # blue
+            if col == _HF_PCT:     return QBrush(QColor(GOLD))
+            if col == _HF_SAMPLES: return QBrush(QColor(GOLD))
+            if col == _HF_LOAD:    return QBrush(QColor('#3fb950'))   # green
+            if col == _HF_PC:      return QBrush(QColor(DIM_COLOR))
+            return QBrush(QColor(TEXT_COLOR))
+
+        if role == Qt.FontRole:
+            return QFont('monospace', 8)
+
+        if role == Qt.BackgroundRole:
+            return QBrush(QColor(BG_DARK))
+
+        if role == _HF_SORT_ROLE:
+            if col == _HF_RANK:    return rank
+            if col == _HF_SAMPLES: return count
+            if col == _HF_PCT:     return pct
+            return func
+
+        return None
+
+
 _TS_COLS = ['Thread', 'Function (leaf)', 'Alloc(incl)', 'Outstanding', 'Allocs']
 _TS_THREAD, _TS_FUNC, _TS_ALLOC, _TS_OUTSTANDING, _TS_ALLOCS = range(5)
 _TS_SORT_ROLE = Qt.UserRole + 30
@@ -1023,7 +1187,7 @@ class HeapProfilerPanel(QWidget):
         title_layout = QHBoxLayout(title_row)
         title_layout.setContentsMargins(10, 6, 10, 6)
 
-        title_lbl = QLabel('\U0001f50d  Heap Profiler  \u2014  Allocation-Site Call Stack Analysis')
+        title_lbl = QLabel('Heap Profiler  \u2014  Allocation-Site Call Stack Analysis')
         title_lbl.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 11pt; border: none;')
         title_layout.addWidget(title_lbl)
@@ -1222,7 +1386,7 @@ class HeapProfilerPanel(QWidget):
         splitter.addWidget(right)
         splitter.setSizes([800, 600])
 
-        self._tabs.addTab(splitter, '\U0001f50d  Heap Allocations')
+        self._tabs.addTab(splitter, 'Heap Allocations')
 
         # In live mode, omit Tab 2 (Allocation Flamegraph) and Tab 3
         # (Thread Profiling & CPU Flame Graph) to prevent heavy computation
@@ -1285,7 +1449,7 @@ class HeapProfilerPanel(QWidget):
         fg_vbox.setContentsMargins(0, 0, 0, 0)
         fg_vbox.setSpacing(2)
 
-        fg_hdr = QLabel('  \U0001f525  Allocation Flamegraph  '
+        fg_hdr = QLabel('Allocation Flamegraph  '
                         '(width = bytes allocated through each call path)')
         fg_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
@@ -1311,7 +1475,7 @@ class HeapProfilerPanel(QWidget):
         cp_vbox.setContentsMargins(0, 0, 0, 0)
         cp_vbox.setSpacing(2)
 
-        cp_hdr = QLabel('  \U0001f4cb  Total Bytes per Call Path  '
+        cp_hdr = QLabel('Total Bytes per Call Path  '
                         '(sorted by bytes \u2014 click column header to re-sort)')
         cp_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
@@ -1337,7 +1501,7 @@ class HeapProfilerPanel(QWidget):
         flame_splitter.setSizes([280, 220])
         flame_vbox.addWidget(flame_splitter, stretch=1)
 
-        self._tabs.addTab(flame_tab, '\U0001f525  Allocation Flamegraph')
+        self._tabs.addTab(flame_tab, 'Allocation Flamegraph')
 
         # ── Tab 3: Call-Chain Memory Ledger ───────────────────────────────
         ledger_tab = QWidget()
@@ -1407,7 +1571,7 @@ class HeapProfilerPanel(QWidget):
         tree_vbox.setContentsMargins(0, 0, 0, 0)
         tree_vbox.setSpacing(2)
         tree_hdr = QLabel(
-            '  \U0001f333  Call-Chain Memory Ledger  '
+            'Call-Chain Memory Ledger  '
             '(outermost function first \u00b7 click column header to sort)')
         tree_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
@@ -1463,7 +1627,7 @@ class HeapProfilerPanel(QWidget):
         detail_vbox = QVBoxLayout(detail_container)
         detail_vbox.setContentsMargins(0, 0, 0, 0)
         detail_vbox.setSpacing(2)
-        detail_hdr = QLabel('  \U0001f4cc  Node Detail  (select a row above)')
+        detail_hdr = QLabel('Node Detail  (select a row above)')
         detail_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
             f'background: {BG_HEADER}; padding: 4px 6px;')
@@ -1494,7 +1658,7 @@ class HeapProfilerPanel(QWidget):
         ts_vbox.setContentsMargins(0, 0, 0, 0)
         ts_vbox.setSpacing(2)
         ts_hdr = QLabel(
-            '  \U0001f4ca  Top Allocation Sites  '
+            'Top Allocation Sites  '
             '(aggregated across all threads, sorted by outstanding bytes)')
         ts_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
@@ -1522,7 +1686,7 @@ class HeapProfilerPanel(QWidget):
         ledger_vbox.setStretch(ledger_vbox.count() - 2, 3)  # tree gets 3x height
         ledger_vbox.setStretch(ledger_vbox.count() - 1, 1)  # flat table gets 1x
 
-        self._tabs.addTab(ledger_tab, '\U0001f333  Call-Chain Ledger')
+        self._tabs.addTab(ledger_tab, 'Call-Chain Ledger')
 
         # Ledger state (built lazily on first activation)
         self._ledger = None
@@ -1573,22 +1737,36 @@ class HeapProfilerPanel(QWidget):
         hot_vbox = QVBoxLayout(hot_widget)
         hot_vbox.setContentsMargins(0, 0, 0, 0)
         hot_vbox.setSpacing(3)
-        self._hot_hdr = QLabel('  \U0001f525  Hot Functions  (application functions, kernel noise filtered)')
+        self._hot_hdr = QLabel('Hot Functions  (application functions, kernel noise filtered)')
         self._hot_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
             f'background: {BG_HEADER}; padding: 4px 6px;')
         hot_vbox.addWidget(self._hot_hdr)
-        self._hot_text = QTextEdit()
-        self._hot_text.setReadOnly(True)
-        self._hot_text.setStyleSheet(
-            f'background: {BG_PANEL}; color: {_INFO_TEXT}; '
-            f'font-family: monospace; font-size: 9pt; border: none; padding: 6px;')
-        self._hot_text.setPlaceholderText(
-            'Hot functions will appear here after loading a trace with\n'
-            'CONFIG_ZTRACER_THREAD_CALLSTACK=y.\n\n'
-            'Shows application-level functions only.\n'
-            'Low-level kernel and architecture functions are filtered out.')
-        hot_vbox.addWidget(self._hot_text, stretch=1)
+
+        # Mode/legend label below header
+        self._hot_mode_lbl = QLabel(
+            '  % = samples containing this function / total samples  ·  '
+            'Application functions only (kernel noise filtered)')
+        self._hot_mode_lbl.setStyleSheet(
+            f'color: {DIM_COLOR}; font-size: 7pt; font-family: monospace; '
+            f'background: {BG_PANEL}; padding: 2px 6px;')
+        hot_vbox.addWidget(self._hot_mode_lbl)
+
+        # Hot functions table
+        self._hot_model = _HotFunctionsModel(self)
+        self._hot_proxy = QSortFilterProxyModel(self)
+        self._hot_proxy.setSourceModel(self._hot_model)
+        self._hot_proxy.setSortRole(_HF_SORT_ROLE)
+        self._hot_table = _make_cp_table(self._hot_proxy)
+        self._hot_table.sortByColumn(_HF_SAMPLES, Qt.DescendingOrder)
+        hf_hdr = self._hot_table.horizontalHeader()
+        hf_hdr.resizeSection(_HF_RANK,    40)
+        hf_hdr.resizeSection(_HF_SAMPLES, 65)
+        hf_hdr.resizeSection(_HF_PCT,     55)
+        hf_hdr.resizeSection(_HF_LOAD,    90)
+        hf_hdr.resizeSection(_HF_PC,      80)
+        hf_hdr.setSectionResizeMode(_HF_FUNC, QHeaderView.Stretch)
+        hot_vbox.addWidget(self._hot_table, stretch=1)
         h_splitter.addWidget(hot_widget)
 
         # Right panel: CPU Flame Graph
@@ -1598,7 +1776,7 @@ class HeapProfilerPanel(QWidget):
         cpu_fg_vbox.setContentsMargins(0, 0, 0, 0)
         cpu_fg_vbox.setSpacing(2)
         cpu_fg_hdr = QLabel(
-            '  \U0001f525  CPU Flame Graph  '
+            'CPU Flame Graph  '
             '(width = sample count  \u00b7  bottom = root  \u00b7  top = preemption point  \u00b7  click to zoom)')
         cpu_fg_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
@@ -1616,7 +1794,7 @@ class HeapProfilerPanel(QWidget):
 
         h_splitter.setSizes([500, 700])
         combined_vbox.addWidget(h_splitter, stretch=1)
-        self._tabs.addTab(combined_tab, '\U0001f4ca  Thread Profiling & CPU Flame Graph')
+        self._tabs.addTab(combined_tab, 'CPU Flame Graph')
 
         root.addWidget(self._tabs, stretch=1)
 
@@ -1714,7 +1892,12 @@ class HeapProfilerPanel(QWidget):
             rec.resolved_frames = [
                 cache.get(pc, f'0x{pc:08x}') for pc in rec.frames
             ]
-        self._progress_lbl.setVisible(False)
+        summary = self._resolver.resolution_summary()
+        if summary:
+            self._progress_lbl.setText(summary)
+            self._progress_lbl.setVisible(True)
+        else:
+            self._progress_lbl.setVisible(False)
         # Refresh all views that depend on resolved symbols
         self._model.beginResetModel()
         self._model.endResetModel()
@@ -1723,6 +1906,10 @@ class HeapProfilerPanel(QWidget):
             self._build_flamegraph()
             self._build_cpu_flamegraph()
             self._build_ledger()
+            self._refresh_hot_functions(
+                self._thread_combo.currentData()
+                if self._thread_combo.currentData() is not None else -1
+            )
         idx = self._table.currentIndex()
         if idx.isValid():
             self._on_row_selected(idx, idx)
@@ -2045,7 +2232,15 @@ class HeapProfilerPanel(QWidget):
     # ── Private — ELF / filter ─────────────────────────────────────────────
 
     def _on_elf_changed(self, path: str) -> None:
-        self._resolver.set_elf(path.strip())
+        path = path.strip()
+        self._resolver.set_elf(path)
+        if path:
+            err = self._resolver.validate()
+            if err:
+                self._progress_lbl.setText(f'⚠ ELF: {err}')
+                self._progress_lbl.setVisible(True)
+            else:
+                self._progress_lbl.setVisible(False)
 
     def _browse_elf(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -2056,8 +2251,14 @@ class HeapProfilerPanel(QWidget):
     def _resolve_all(self) -> None:
         """Resolve all PC addresses and refresh all views.
 
+        Validates the ELF before launching the worker.
         Tab 2/Tab 3 builders are only invoked in post_process mode.
         """
+        err = self._resolver.validate()
+        if err:
+            self._progress_lbl.setText(f'⚠ {err}')
+            self._progress_lbl.setVisible(True)
+            return
         all_pcs = self._collect_all_pcs()
         if all_pcs:
             self._launch_symbol_worker(all_pcs)
@@ -2068,6 +2269,10 @@ class HeapProfilerPanel(QWidget):
             if self._mode == 'post_process':
                 self._build_flamegraph()
                 self._build_cpu_flamegraph()
+                self._refresh_hot_functions(
+                    self._thread_combo.currentData()
+                    if self._thread_combo.currentData() is not None else -1
+                )
             idx = self._table.currentIndex()
             if idx.isValid():
                 self._on_row_selected(idx, idx)
@@ -2330,11 +2535,11 @@ class HeapProfilerPanel(QWidget):
         td = self._trace_data
         if not td.has_thread_callstack_data():
             self._prof_stats_lbl.setText(
-                'No data — rebuild with CONFIG_ZTRACER_THREAD_CALLSTACK=y')
-            self._hot_text.setPlainText(
-                'No thread call stack data.\n\n'
-                'Rebuild firmware with CONFIG_ZTRACER_THREAD_CALLSTACK=y\n'
-                'and recapture the trace.')
+                'No data — rebuild with CONFIG_FRAME_POINTER=y')
+            self._hot_model.load([], 1)
+            self._hot_mode_lbl.setText(
+                '  No thread call stack data.  '
+                'Rebuild firmware with CONFIG_FRAME_POINTER=y and recapture the trace.')
             return
 
         self._thread_combo.blockSignals(True)
@@ -2363,7 +2568,8 @@ class HeapProfilerPanel(QWidget):
             thread_idx if thread_idx >= 0 else None,
             exclusive=False)
         if not hot:
-            self._hot_text.setPlainText('No hot function data.')
+            self._hot_model.load([], 1)
+            self._hot_mode_lbl.setText('  No hot function data.')
             return
 
         from collections import defaultdict as _dd
@@ -2381,7 +2587,8 @@ class HeapProfilerPanel(QWidget):
                 merged_pc[func] = pc
 
         if not merged_counts:
-            self._hot_text.setPlainText('No hot application functions detected.')
+            self._hot_model.load([], 1)
+            self._hot_mode_lbl.setText('  No hot application functions detected.')
             return
 
         sorted_hot = sorted(merged_counts.items(), key=lambda x: -x[1])[:20]
@@ -2392,21 +2599,20 @@ class HeapProfilerPanel(QWidget):
             if (thread_idx < 0 or tidx == thread_idx)
         ))
         total_denom = max(total_samples, 1)
+        max_count = sorted_hot[0][1] if sorted_hot else 1
 
-        lines = [
-            f'Mode: Application Functions Only (all Zephyr kernel noise filtered)',
-            f'% = samples containing this function / total samples ({total_samples})',
-            f'{"Rank":<5} {"Count":>6} {"% Time":>7}  Function',
-            '\u2500' * 70,
-        ]
+        rows = []
         for rank, (func, count) in enumerate(sorted_hot, 1):
-            pct = count * 100.0 / total_denom
-            pc  = merged_pc.get(func, 0)
-            bar = '\u2588' * int(pct / 5)
-            lines.append(f'#{rank:<4} {count:>6}  {pct:>6.1f}%  {func}')
-            lines.append(f'       {bar}  (0x{pc:08x})')
-            lines.append('')
-        self._hot_text.setPlainText('\n'.join(lines))
+            pct    = count * 100.0 / total_denom
+            pc     = merged_pc.get(func, 0)
+            bar    = _make_bar(count, max_count)
+            pc_hex = f'0x{pc:08x}'
+            rows.append((rank, func, count, pct, bar, pc_hex))
+
+        self._hot_model.load(rows, max_count)
+        self._hot_mode_lbl.setText(
+            f'  % = samples / total ({total_samples:,})  ·  '
+            f'Application functions only  ·  {len(rows)} functions shown')
 
     def _on_thread_selected(self, index: int) -> None:
         if self._trace_data is None:

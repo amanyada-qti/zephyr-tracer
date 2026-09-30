@@ -103,7 +103,7 @@ class MainWindow(QMainWindow):
         self._resolver = ElfSymbolResolver()
 
         # ── Window setup ──────────────────────────────────────────────────────
-        self.setWindowTitle('zTracer System Analyzer')
+        self.setWindowTitle('zTracer')
         self.resize(1600, 900)
         self._apply_dark_palette()
         self.setStyleSheet(MAIN_WINDOW_QSS)
@@ -122,7 +122,7 @@ class MainWindow(QMainWindow):
 
         # Memory Dashboard and Heap Profiler are independent modeless windows
         self._memory    = MemoryDashboard()
-        self._memory.setWindowTitle('Memory Utilization')
+        self._memory.setWindowTitle('Memory Dashboard')
         self._memory.resize(1200, 700)
 
         self._heap      = HeapProfilerPanel(mode=self._mode)
@@ -246,18 +246,18 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
 
         # Memory Dashboard and Heap Profiler as independent modeless windows
-        act_mem = QAction('&Memory Utilization', self)
+        act_mem = QAction('&Memory Dashboard', self)
         act_mem.setShortcut('Ctrl+M')
         act_mem.setToolTip(
-            'Open Memory Utilization window — stack, heap, slab, and RAM charts.')
+            'Open Memory Dashboard window — stack, heap, slab, and RAM charts.')
         act_mem.triggered.connect(self._show_memory)
         view_menu.addAction(act_mem)
 
-        act_heap = QAction('🔍 &Heap Profiler  (Call Stack)', self)
+        act_heap = QAction('&Heap Profiler', self)
         act_heap.setShortcut('Ctrl+H')
         act_heap.setToolTip(
             'Open Heap Profiler window — allocation-site call stack analysis.\n'
-            'Requires CONFIG_FRAME_POINTER=y in firmware build.')
+            'Requires CONFIG_FRAME_POINTER=y in build.')
         act_heap.triggered.connect(self._show_heap_profiler)
         view_menu.addAction(act_heap)
         view_menu.addSeparator()
@@ -430,7 +430,7 @@ class MainWindow(QMainWindow):
         self._status_info.setText(
             f'Events: {n_ev:,}  |  Migrations: {n_mig}  |  Duration: {dur}  |  ')
         self._status_info.setStyleSheet(f'color: {DIM_COLOR};')
-        self.setWindowTitle(f'zTracer System Analyzer — {name}')
+        self.setWindowTitle('zTracer Post Process: CPU dashboard')
 
     def _on_load_error(self, msg: str) -> None:
         if hasattr(self, '_progress') and self._progress is not None:
@@ -486,7 +486,7 @@ class MainWindow(QMainWindow):
         self._status_info.setText(
             f'Events: {n_ev:,}  |  Migrations: {n_mig}  |  Duration: {dur}  |  ')
         self._status_info.setStyleSheet(f'color: {DIM_COLOR};')
-        self.setWindowTitle(f'zTracer Live Dashboard — {name}')
+        self.setWindowTitle('zTracer Live: CPU dashboard')
 
     def _on_provider_incremental_update(
         self, trace_data: TraceData, new_events: dict
@@ -609,7 +609,7 @@ class MainWindow(QMainWindow):
             '</table><br>'
             '<b>Click</b> on a segment to see details.<br>'
             '<b>Ctrl+O</b> to open a trace file.<br>'
-            '<b>Ctrl+M</b> to open Memory Utilization window.<br>'
+            '<b>Ctrl+M</b> to open Memory Dasboard window.<br>'
             '<b>Ctrl+H</b> to open Heap Profiler window.<br><br>'
             '<b>Flag Markers:</b><br>'
             '<table>'

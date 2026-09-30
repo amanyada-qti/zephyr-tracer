@@ -492,7 +492,7 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 		{
 			extern struct sys_heap _system_heap;
 			struct sys_memory_stats heap;
-			if (sys_heap_runtime_stats_get(&_system_heap, &heap) == 0) {
+		if (sys_heap_runtime_stats_get(&_system_heap, &heap) == 0) {
 				heap_used_bytes =
 					(uint32_t)(heap.allocated_bytes & 0xFFFFFFFFU);
 				emit("perf_heap_alloc", 0U, heap_used_bytes);
@@ -500,6 +500,14 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 				     (uint32_t)(heap.free_bytes & 0xFFFFFFFFU));
 				emit("perf_heap_max",   0U,
 				     (uint32_t)(heap.max_allocated_bytes & 0xFFFFFFFFU));
+
+				/* perf_heap_pool: arg0 = configured pool size (bytes), arg1 = 0
+				 * Emitted every interval so the visualiser always knows the
+				 * exact pool size (CONFIG_HEAP_MEM_POOL_SIZE) rather than
+				 * estimating it from physical RAM.  Fixes heap-efficiency
+				 * calculations in the System Overview panel. */
+				emit("perf_heap_pool",
+				     (uint32_t)CONFIG_HEAP_MEM_POOL_SIZE, 0U);
 			}
 		}
 #endif
@@ -523,6 +531,13 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 				emit("perf_slab_max",  slab_idx,
 				     k_mem_slab_max_used_get(slab));
 #endif
+			/* perf_slab_info: arg0 = slab_idx, arg1 = num_blocks (total capacity)
+				 * Emits the exact block count per slab so the visualiser can
+				 * show per-slab capacity.  block_size is not accessible through
+				 * the Zephyr v4.3.0 public API; the visualiser uses the
+				 * configured _SLAB_BLK_SZ default for byte calculations. */
+				emit("perf_slab_info", slab_idx, total);
+
 				slab_used_bytes  += used  * zap_slab_blksz;
 				slab_total_bytes += total * zap_slab_blksz;
 				slab_idx++;

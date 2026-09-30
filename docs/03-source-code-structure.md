@@ -26,16 +26,12 @@
 ztracer/                        ← Workspace root (west workspace)
 ├── zTracer/                    ← zTracer firmware + visualizer
 ├── dummy_apps/                 ← Demo Zephyr applications
+├── docs/                       ← Project documentation
 ├── README.md                   ← Project README
 ├── CONTRIBUTING.md             ← Contribution guidelines
 ├── CODE-OF-CONDUCT.md          ← Code of conduct
 └── SECURITY.md                 ← Security policy
 ```
-
-| Directory | Purpose | Ownership | Modify? |
-|-----------|---------|-----------|---------|
-| `zTracer/` | All zTracer source code | zTracer team | ✅ Yes |
-| `dummy_apps/` | Demo Zephyr applications for testing | zTracer team | ✅ Yes |
 
 ---
 
@@ -43,13 +39,11 @@ ztracer/                        ← Workspace root (west workspace)
 
 ```
 zTracer/
-├── main.c                      ← Firmware entry point (Zephyr app_main)
+├── main.c                      ← Firmware entry point
 ├── prj.conf                    ← Active Kconfig configuration
 ├── Kconfig                     ← Kconfig option definitions
 ├── CMakeLists.txt              ← Zephyr CMake build file
 ├── README.md                   ← zTracer README
-├── SETUP.md                    ← Environment setup guide
-├── trace.txt                   ← Sample babeltrace2-decoded trace (for testing)
 ├── boards/                     ← Board-specific overlays
 ├── ctf/                        ← CTF trace capture directory (gitignored)
 │   ├── metadata                ← CTF metadata (TSDL schema)
@@ -68,8 +62,6 @@ zTracer/
 | `main.c` | Firmware entry point; starts the probe service | Firmware tasks only |
 | `CMakeLists.txt` | CMake build configuration | Firmware build tasks |
 | `Kconfig` | Kconfig option definitions | Adding new probe options |
-| `trace.txt` | Sample trace for visualizer testing | Visualizer development |
-| `SETUP.md` | Step-by-step environment setup | Onboarding |
 
 ### prj.conf — Active Kconfig Options
 
@@ -79,17 +71,16 @@ CONFIG_TRACING=y
 CONFIG_TRACING_CTF=y
 
 # zTracer probe
-CONFIG_ZTRACER_PROBE=y
-CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS=2000   # Sampling period (ms)
+CONFIG_ZTRACER_PROBE_MOD_ENABLED=y
+CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS=1000   # Sampling period (ms)
 
 # SMP configuration
-CONFIG_SMP=y
-CONFIG_MP_MAX_NUM_CPUS=3                  # Number of CPU cores
+CONFIG_MP_MAX_NUM_CPUS=2                  # Number of CPU cores
 
 # Memory features
-CONFIG_HEAP_MEM_POOL_SIZE=65536
-CONFIG_THREAD_STACK_INFO=y
+CONFIG_HEAP_MEM_POOL_SIZE=32768
 CONFIG_THREAD_MONITOR=y
+CONFIG_FRAME_POINTER=y                    # Heap profiler + call-stack sampling
 ```
 
 ---
@@ -100,30 +91,28 @@ CONFIG_THREAD_MONITOR=y
 ztracer_probe/
 ├── Kconfig                     ← Probe-specific Kconfig options
 ├── CMakeLists.txt              ← Probe CMake build
-├── ztracer_probe.c             ← Main probe service (periodic sampling)
-├── ztracer_probe.h             ← Public probe API
-├── ztracer_heap.c              ← Heap allocation tracking hooks
-├── ztracer_heap.h              ← Heap tracking API
-├── ztracer_callstack.c         ← Call-stack sampling
-└── ztracer_callstack.h         ← Call-stack API
+├── ztracer_probe_mod.c         ← Probe implementation (periodic sampling + heap hooks)
+└── ztracer_probe_mod.h         ← Public probe API
 ```
 
 | File | Purpose | Ownership |
 |------|---------|-----------|
-| `ztracer_probe.c` | Main background service thread; periodic `perf_*` event emission | Firmware team |
-| `ztracer_probe.h` | Public API: `ztracer_probe_start()`, `ztracer_probe_stop()` | Firmware team |
-| `ztracer_heap.c` | Hooks into Zephyr heap allocator; emits `perf_heap_tid_alloc/free` | Firmware team |
-| `ztracer_callstack.c` | Periodic call-stack sampling; emits `perf_cs_thread` events | Firmware team |
-| `Kconfig` | `CONFIG_ZTRACER_PROBE_*` option definitions | Firmware team |
+| `ztracer_probe_mod.c` | Background service thread; periodic `perf_*` events + `__wrap_k_malloc/free` heap hooks | Firmware team |
+| `ztracer_probe_mod.h` | Public API: `ztracer_probe_mod_init()`, `ztracer_probe_mod_start()`, `ztracer_probe_mod_stop()` | Firmware team |
+| `Kconfig` | `CONFIG_ZTRACER_PROBE_MOD_*` option definitions | Firmware team |
 
 ### Probe Kconfig Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `CONFIG_ZTRACER_PROBE` | `n` | Enable the zTracer probe service |
-| `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` | `2000` | Sampling period in milliseconds |
-| `CONFIG_ZTRACER_PROBE_STACK_SIZE` | `2048` | Probe thread stack size |
-| `CONFIG_ZTRACER_PROBE_PRIORITY` | `14` | Probe thread priority (lowest = highest number) |
+| `CONFIG_ZTRACER_PROBE_MOD_ENABLED` | `n` | Enable the zTracer probe service |
+| `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` | `1000` | Sampling period in milliseconds |
+| `CONFIG_ZTRACER_PROBE_MOD_WARMUP_MS` | `500` | Warmup delay before first sample |
+| `CONFIG_ZTRACER_PROBE_MOD_SAMPLER_ITERS` | `4` | Iterations per sampling cycle |
+| `CONFIG_ZTRACER_PROBE_MOD_STACK_SIZE` | `2048` | Probe thread stack size |
+| `CONFIG_ZTRACER_PROBE_MOD_PRIO` | `3` | Probe monitor thread priority |
+| `CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO` | `10` | CPU load monitor thread priority |
+| `CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` | `1000` | CPU load sampling interval |
 
 ---
 
@@ -147,11 +136,11 @@ ztracer_visualizer/
     └── tests/
 ```
 
-| Directory | Purpose | Ownership |
-|-----------|---------|-----------|
-| `live/` | Live streaming mode launcher | Visualizer team |
-| `post_process/` | Post-process mode launcher | Visualizer team |
-| `core/` | Shared domain, application, infrastructure, presentation | Visualizer team |
+| Directory | Purpose |
+|-----------|---------|
+| `live/` | Live streaming mode launcher |
+| `post_process/` | Post-process mode launcher |
+| `core/` | Shared domain, application, infrastructure, presentation |
 
 ### Entry Points
 
@@ -166,7 +155,7 @@ ztracer_visualizer/
 ## 3.5 core/domain/ — Domain Layer
 
 **Rule:** Pure Python. No PySide6, no subprocess, no file I/O, no infrastructure imports.
-**Test coverage:** 68 unit tests across 3 test files.
+**Test coverage:** 120 unit tests across 5 domain test files.
 
 ```
 core/domain/
@@ -175,7 +164,8 @@ core/domain/
 │   ├── __init__.py
 │   ├── trace.py                ← TraceData, Segment, thread_color()
 │   ├── thread_state.py         ← STATE_*, StateSegment, Transition, BLOCKING_EVENTS
-│   └── layout_state.py         ← WorkspaceState, PanelConfig, DEFAULT_WORKSPACE_STATE
+│   ├── layout_state.py         ← WorkspaceState, PanelConfig, DEFAULT_WORKSPACE_STATE
+│   └── symbols.py              ← Frame, AllocRecord (heap profiler data structures)
 ├── parsers/
 │   ├── __init__.py
 │   ├── line_tokenizer.py       ← CTF text → events dict
@@ -184,7 +174,8 @@ core/domain/
 └── analytics/
     ├── __init__.py
     ├── execution_profiler.py   ← hot_functions(), thread_callstack_samples()
-    └── heap_replayer.py        ← Per-thread outstanding heap bytes timeline
+    ├── heap_replayer.py        ← Per-thread outstanding heap bytes timeline
+    └── call_chain_ledger.py    ← CallChainLedger, LedgerNode, build_ledger_from_trace()
 ```
 
 ### models/trace.py
@@ -211,12 +202,25 @@ search in `query_segments_in_range` depends on this ordering.
 
 | Symbol | Type | Value | Description |
 |--------|------|-------|-------------|
-| `STATE_BLOCKED` | `int` | `0` | Thread waiting (mutex, semaphore, sleep) |
+| `STATE_BLOCKED` | `int` | `0` | Generic blocked (backward compat / unknown cause) |
 | `STATE_READY` | `int` | `1` | Thread runnable but not scheduled |
 | `STATE_RUNNING` | `int` | `2` | Thread executing on a CPU core |
-| `BLOCKING_EVENTS` | `frozenset` | `{'mutex_lock_blocking', 'semaphore_take_blocking', 'thread_sched_pend', 'k_sleep_enter'}` | Events that transition a thread to BLOCKED |
+| `STATE_SLEEPING` | `int` | `3` | Blocked on a timeout (`k_sleep`) |
+| `STATE_PENDING` | `int` | `4` | Blocked on a sync object (semaphore / mutex) |
+| `STATE_SUSPENDED` | `int` | `5` | `k_thread_suspend()` called |
+| `STATE_DEAD` | `int` | `6` | `k_thread_abort()` / natural exit |
+| `BLOCKING_EVENTS` | `frozenset` | `{'mutex_lock_blocking', 'semaphore_take_blocking', 'k_sleep_enter'}` | Events that transition a thread to BLOCKED/PENDING/SLEEPING |
 | `StateSegment` | `dataclass` | — | Non-overlapping time interval with state and cause |
 | `Transition` | `dataclass` | — | Audit log entry for state machine transitions |
+
+### models/symbols.py
+
+**Purpose:** Data structures for the Heap Profiler.
+
+| Class | Description |
+|-------|-------------|
+| `Frame` | Single call-stack frame (PC + resolved symbol string). |
+| `AllocRecord` | One heap allocation: `seq`, `ts`, `tid`, `tid_name`, `size`, `frames`, `leaked`, `resolved_frames`. |
 
 ### parsers/line_tokenizer.py
 
@@ -242,6 +246,8 @@ regardless of trace file size (1–5 GB).
 | `_alloc_callstacks` | `dict` | `{seq: {'ts', 'tid', 'size', 'frames'}}` |
 | `_thread_heap_peak` | `dict` | `{tid_32: peak_bytes}` |
 
+All other `perf_*` named events are stored generically as `events[name].append((ts, arg0, arg1))`.
+
 ### parsers/strategies.py
 
 **Purpose:** Segment-building state machines. Selects the best available strategy.
@@ -255,8 +261,8 @@ regardless of trace file size (1–5 GB).
 | **5** | `native_in` + `native_out` only | ⚠️ Minimal — no probe, no CPU IDs |
 | **6** | No usable events | ❌ Empty result |
 
-**Key constant:** `NUM_CPUS = 3` — number of CPU cores. Update this when changing the
-SMP configuration.
+**Key constant:** `NUM_CPUS = 2` — number of CPU cores. Must match `CONFIG_MP_MAX_NUM_CPUS`
+in `prj.conf` and `NUM_CPUS` in `dark_theme.py`.
 
 ### parsers/thread_state_machine.py
 
@@ -269,7 +275,7 @@ SMP configuration.
 | `k_sleep_enter` (or any `BLOCKING_EVENTS`) | Rule 0 | Stored in `pending_blocking_event` register |
 | `thread_sched_ready` | Rule 1 | `READY` |
 | `thread_switched_in` | Rule 2 | `RUNNING` |
-| `thread_switched_out` + pending event | Rule 3a | `BLOCKED` |
+| `thread_switched_out` + pending event | Rule 3a | `BLOCKED` / `SLEEPING` / `PENDING` (per `BLOCKING_EVENT_STATE`) |
 | `thread_switched_out` + no pending event | Rule 3b | `READY` |
 
 ### analytics/execution_profiler.py
@@ -294,6 +300,16 @@ HeapReplayer.build_timeline(alloc_events, tid=None) -> List[Tuple[float, int]]
 **Algorithm:** Replay alloc/free events chronologically. Maintain running `current_bytes`.
 Never goes below 0. Track `peak_bytes`. Emit `(ts, current_bytes)` at each event.
 
+### analytics/call_chain_ledger.py
+
+**Purpose:** Builds a per-thread call-chain memory ledger from heap allocation records.
+
+| Symbol | Description |
+|--------|-------------|
+| `LedgerNode` | One call-chain node: `alloc_bytes`, `freed_bytes`, `released_bytes`, `cross_frees` |
+| `CallChainLedger` | Aggregates `AllocRecord` objects into a tree of `LedgerNode` per thread |
+| `build_ledger_from_trace(trace_data)` | Top-level entry point; returns the ledger root per thread |
+
 ---
 
 ## 3.6 core/application/ — Application Layer
@@ -305,8 +321,8 @@ core/application/
 ├── __init__.py
 ├── providers/
 │   ├── __init__.py
-│   ├── trace_provider.py       ← TraceProvider (post-process data source)
-│   ├── analyzer_provider.py    ← AnalyzerProvider
+│   ├── base_provider.py        ← BaseProvider (shared provider interface)
+│   ├── analyzer_provider.py    ← AnalyzerProvider (post-process data source)
 │   └── live_provider.py        ← LiveProvider (live streaming data source)
 ├── services/
 │   ├── __init__.py
@@ -314,14 +330,16 @@ core/application/
 └── use_cases/
     ├── __init__.py
     ├── load_trace.py            ← LoadTraceUseCase
-    └── layout_use_cases.py     ← Layout management use cases
+    ├── load_workspace_layout.py ← LoadWorkspaceLayoutUseCase
+    ├── save_workspace_layout.py ← SaveWorkspaceLayoutUseCase
+    └── reset_workspace_layout.py ← ResetWorkspaceLayoutUseCase
 ```
 
 | Module | Class | Responsibility |
 |--------|-------|----------------|
 | `use_cases/load_trace.py` | `LoadTraceUseCase` | Coordinates `tokenize_trace_file` + `build_trace_data` |
 | `services/layout_manager.py` | `LayoutManager` | Panel visibility, geometry, persistence via `LayoutStoreAdapter` |
-| `providers/trace_provider.py` | `TraceProvider` | Post-process mode: provides `TraceData` to presentation layer |
+| `providers/analyzer_provider.py` | `AnalyzerProvider` | Post-process mode: provides `TraceData` to presentation layer |
 | `providers/live_provider.py` | `LiveProvider` | Live mode: provides incremental `TraceData` batches |
 
 ---
@@ -374,7 +392,8 @@ core/presentation/
 ├── viewmodels/
 │   ├── __init__.py
 │   ├── timeline_viewmodel.py   ← Shared viewport SSoT
-│   └── thread_state_viewmodel.py ← Thread lane slots, LOD threshold
+│   ├── thread_state_viewmodel.py ← Thread lane slots, LOD threshold
+│   └── layout_viewmodel.py     ← Workspace layout state ViewModel
 └── screens/
     ├── __init__.py
     ├── main_window.py          ← MainWindow (mode-aware, toolbar)
@@ -383,7 +402,7 @@ core/presentation/
         ├── timeline_canvas.py  ← CPU Timeline (multi-section)
         ├── thread_state_canvas.py ← Thread State lanes (OpenGL)
         ├── memory_dashboard.py ← 4-quadrant Memory Dashboard
-        ├── heap_profiler.py    ← 3-tab Heap Profiler + flamegraph
+        ├── heap_profiler.py    ← 4-tab Heap Profiler (Allocations, Flamegraph, Call-Chain Ledger, CPU Profiling)
         ├── thread_legend.py    ← Thread color legend
         ├── details_panel.py    ← Selection details panel
         └── events_grid.py      ← Tabular event log
@@ -396,7 +415,7 @@ else in the presentation layer.
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `NUM_CPUS` | `3` | Number of CPU cores (update for different SMP configs) |
+| `NUM_CPUS` | `2` | Number of CPU cores (must match `CONFIG_MP_MAX_NUM_CPUS` and `strategies.py`) |
 | `CPU_COLORS` | `['#58a6ff', '#3fb950', '#e3b341', '#f85149']` | Per-core colors (blue, green, yellow, red) |
 | `BG_DARK` | `'#1e222b'` | Main canvas background |
 | `BG_PANEL` | `'#16181d'` | Side docks and panels |
@@ -443,21 +462,25 @@ core/tests/
 ├── __init__.py
 ├── domain/
 │   ├── __init__.py
-│   ├── test_parsers.py         ← 29 tests: tokenizer, strategies, viewport query
-│   ├── test_analytics.py       ← 15 tests: ExecutionProfiler, HeapReplayer
-│   └── test_thread_state.py    ← 24 tests: state machine, segment invariants
+│   ├── test_parsers.py           ← 23 tests: tokenizer, strategies, viewport query
+│   ├── test_analytics.py         ← 15 tests: ExecutionProfiler, HeapReplayer
+│   ├── test_thread_state.py      ← 24 tests: state machine, segment invariants
+│   ├── test_call_chain_ledger.py ← 27 tests: CallChainLedger, cross-chain frees, ledger nodes
+│   └── test_live_fixes.py        ← 31 tests: live-mode edge cases
 └── application/
     ├── __init__.py
-    └── test_layout_manager.py  ← 17 tests: LayoutManager, LayoutStoreAdapter
+    └── test_layout_manager.py    ← 17 tests: LayoutManager, LayoutStoreAdapter
 ```
 
-**Total: 85 tests. All must pass before any PR.**
+**Total: 137 tests. All must pass before any PR.**
 
 | Test File | Tests | Coverage |
 |-----------|-------|----------|
-| `test_parsers.py` | 29 | Timestamp parsing, tokenizer, all 6 strategies, CPU 2 lane, viewport query, layout state |
+| `test_parsers.py` | 23 | Timestamp parsing, tokenizer, all 6 strategies, viewport query, layout state |
 | `test_analytics.py` | 15 | `ExecutionProfiler.hot_functions`, `HeapReplayer.build_timeline`, edge cases |
 | `test_thread_state.py` | 24 | State machine rules, `StateSegment` invariants, blocking event handling |
+| `test_call_chain_ledger.py` | 27 | `CallChainLedger` build, cross-chain free attribution, `LedgerNode` accounting |
+| `test_live_fixes.py` | 31 | Live-mode incremental update edge cases |
 | `test_layout_manager.py` | 17 | `LayoutManager` CRUD, `LayoutStoreAdapter` round-trip, JSON persistence |
 
 ### Running Tests
@@ -465,10 +488,11 @@ core/tests/
 ```bash
 cd zTracer/ztracer_visualizer
 
-# Run all test suites
 python core/tests/domain/test_parsers.py -v
 python core/tests/domain/test_analytics.py -v
 python core/tests/domain/test_thread_state.py -v
+python core/tests/domain/test_call_chain_ledger.py -v
+python core/tests/domain/test_live_fixes.py -v
 python core/tests/application/test_layout_manager.py -v
 ```
 
@@ -479,25 +503,23 @@ python core/tests/application/test_layout_manager.py -v
 ```
 dummy_apps/
 ├── CMakeLists.txt              ← Top-level CMake for all dummy apps
-├── dummy_apps.c                ← Main application entry point
+├── dummy_apps.c                ← Shared helpers (no main(); each module self-starts via SYS_INIT)
 ├── dummy_apps.h                ← Shared application header
 ├── Kconfig                     ← Kconfig for dummy app selection
-├── dummy_audio/                ← Audio pipeline simulation (aud_mixer, aud_decoder)
-├── dummy_camera/               ← Camera pipeline simulation (cam_encoder, cam_capture, cam_isp)
-├── dummy_display/              ← Display pipeline simulation (disp_render)
-├── dummy_network/              ← Network stack simulation (net_rx)
-└── dummy_sensor/               ← Sensor pipeline simulation
+├── dummy_audio/                ← Audio pipeline simulation
+├── dummy_camera/               ← Camera pipeline simulation
+├── dummy_display/              ← Display pipeline simulation
+├── dummy_network/              ← Network stack simulation
+├── dummy_sensor/               ← Sensor pipeline simulation
+├── dummy_sync/                 ← Synchronization workload (semaphores, mutexes, timers)
+└── dummy_mem_test/             ← Deterministic A/B/C/D heap allocation test (Call-Chain Ledger)
 ```
 
-**Purpose:** Provides a realistic multi-threaded workload for testing zTracer. Each
-`dummy_*` module creates one or more Zephyr threads that simulate real application behavior
-(sleep cycles, memory allocations, CPU-intensive work).
+**Purpose:** Provides a realistic multi-threaded workload for testing zTracer. Each module
+auto-starts via `SYS_INIT` and creates one or more Zephyr threads.
 
-**Thread names in traces:**
-- `aud_mixer`, `aud_decoder` — from `dummy_audio/`
-- `cam_encoder`, `cam_capture`, `cam_isp` — from `dummy_camera/`
-- `disp_render` — from `dummy_display/`
-- `net_rx` — from `dummy_network/`
+For the full module reference — Kconfig flags, thread names, SYS_INIT priorities, and
+scenario selectors — see **[`dummy_apps/README.md`](../dummy_apps/README.md)**.
 
 ---
 
@@ -521,9 +543,9 @@ dummy_apps/
 
 | Change | Files to Modify | Tests to Run |
 |--------|----------------|--------------|
-| Add a new CPU core | `dark_theme.py` (NUM_CPUS), `strategies.py` (NUM_CPUS) | All 85 tests |
+| Add a new CPU core | `dark_theme.py` (NUM_CPUS), `strategies.py` (NUM_CPUS), `prj.conf` (CONFIG_MP_MAX_NUM_CPUS) | All 137 tests |
 | Add a new probe event | `line_tokenizer.py`, `trace.py` (accessor), `memory_dashboard.py` or relevant widget | `test_parsers.py` |
-| Add a new blocking event | `thread_state.py` (BLOCKING_EVENTS) | `test_thread_state.py` |
+| Add a new blocking event | `thread_state.py` (BLOCKING_EVENTS + BLOCKING_EVENT_STATE) | `test_thread_state.py` |
 | Add a new thread state lane | `thread_state_viewmodel.py` (MAX_SLOTS), `thread_state_canvas.py` | `test_thread_state.py` |
 | Change thread colors | `trace.py` (`thread_color()`) only | `test_parsers.py` |
 | Add a new timeline section | `timeline_canvas.py` (new `_TimelineSection` subclass) | Manual UI test |
@@ -537,7 +559,6 @@ dummy_apps/
 | `zephyr/` (entire tree) | West-managed; changes lost on `west update` |
 | `zephyr-sdk-0.17.4/` | SDK installation; changes break builds |
 | `ztracer_thread_states_venv/` | Python venv; use `pip install` instead |
-| `post_process/qt_viewer/` | Legacy reference; superseded by new architecture |
 
 ### 3.11.4 Import Rules (Enforced by Architecture)
 

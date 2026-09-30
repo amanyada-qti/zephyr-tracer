@@ -24,7 +24,10 @@ from typing import Dict, List, Optional, Tuple
 from ..models.trace import Segment, TraceData, thread_color
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-NUM_CPUS      = 2
+# NUM_CPUS is intentionally NOT defined here.  The number of CPU cores is
+# derived from the trace at parse time by _detect_n_cpus() and stored in
+# TraceData.n_cpus.  Hard-coding it here caused cpu_id=2+ events to be
+# silently discarded on 3+ core systems.
 THREAD_Y_BASE = 10
 
 CPU_COLORS = ['#58a6ff', '#3fb950', '#e3b341', '#f85149']
@@ -32,6 +35,26 @@ CPU_COLORS = ['#58a6ff', '#3fb950', '#e3b341', '#f85149']
 # golden-angle HSL generator shared by both the parser and the presentation
 # layer, guaranteeing that CPU lane blocks and thread legend swatches always
 # resolve to the exact same color for any given thread index.
+
+
+def _detect_n_cpus(events: dict, native_in: list, native_out: list) -> int:
+    """Detect the number of CPU cores from trace events.
+
+    Uses the maximum cpu_id seen across all event sources + 1.
+    Guards against corrupt cpu_id values (max 16 cores).
+    Falls back to 1 if no cpu_id data is found.
+    """
+    cpu_ids: set = set()
+    for _ts, _tid, cpu_id in native_in:
+        if 0 <= cpu_id < 16:
+            cpu_ids.add(cpu_id)
+    for _ts, _tid, cpu_id in native_out:
+        if 0 <= cpu_id < 16:
+            cpu_ids.add(cpu_id)
+    for _ts, cpu_id, _load in events.get('perf_cpu_load', []):
+        if 0 <= cpu_id < 16:
+            cpu_ids.add(cpu_id)
+    return max(cpu_ids) + 1 if cpu_ids else 1
 
 
 # ── Segment-closing helper ────────────────────────────────────────────────────
@@ -63,6 +86,7 @@ def _build_native_segments(
     native_out:     list,
     tid_to_idx:     dict,
     total_duration: float,
+    n_cpus:         int = 2,
 ) -> Tuple[dict, dict]:
     """
     Strategy 1 & 4: Build CPU/thread segments from native context-switch events
@@ -84,10 +108,10 @@ def _build_native_segments(
             continue
 
         tidx    = tid_to_idx[raw_tid]
-        has_cpu = 0 <= cpu_id < NUM_CPUS
+        has_cpu = 0 <= cpu_id < n_cpus
 
         if action == 'in':
-            assigned_cpu = cpu_id if has_cpu else _first_free_cpu(cpu_state)
+            assigned_cpu = cpu_id if has_cpu else _first_free_cpu(cpu_state, n_cpus)
             # FIX: close previous segment before overwriting cpu_state
             if assigned_cpu in cpu_state:
                 prev_tidx, prev_start = cpu_state[assigned_cpu]
@@ -123,6 +147,7 @@ def _build_native_segments_no_probe(
     native_out:         list,
     native_tid_to_name: dict,
     total_duration:     float,
+    n_cpus:             int = 2,
 ) -> Tuple[dict, dict, dict]:
     """
     Strategy 2 & 5: Build CPU/thread segments from native context-switch events
@@ -147,10 +172,10 @@ def _build_native_segments_no_probe(
             next_idx += 1
 
         tidx    = tid_to_idx[raw_tid]
-        has_cpu = 0 <= cpu_id < NUM_CPUS
+        has_cpu = 0 <= cpu_id < n_cpus
 
         if action == 'in':
-            assigned_cpu = cpu_id if has_cpu else _first_free_cpu(cpu_state)
+            assigned_cpu = cpu_id if has_cpu else _first_free_cpu(cpu_state, n_cpus)
             if assigned_cpu in cpu_state:
                 prev_tidx, prev_start = cpu_state[assigned_cpu]
                 dur = ts - prev_start
@@ -248,8 +273,8 @@ def _merge_probe_names(thread_name_map: dict, probe_names: dict) -> None:
             existing_indices.add(safe_idx)
 
 
-def _first_free_cpu(cpu_state: dict) -> int:
-    for cid in range(NUM_CPUS):
+def _first_free_cpu(cpu_state: dict, n_cpus: int) -> int:
+    for cid in range(n_cpus):
         if cid not in cpu_state:
             return cid
     return 0
@@ -292,18 +317,21 @@ def build_trace_data(path: str, events: dict) -> TraceData:
         and any(e[2] >= 0 for e in native_out)
     )
 
+    # ── Detect CPU count from trace data ──────────────────────────────────────
+    n_cpus = _detect_n_cpus(events, native_in, native_out)
+
     # ── Strategy selector ─────────────────────────────────────────────────────
     if native_in and native_out and tid_map_events and native_has_cpu:
         # Strategy 1: Best path
         cpu_segs, thread_segs = _build_native_segments(
-            native_in, native_out, tid_to_idx, total_duration)
+            native_in, native_out, tid_to_idx, total_duration, n_cpus)
         thread_name_map = _build_thread_name_map(thread_cpu, trace_names, thread_prio)
 
     elif native_in and native_out and native_has_cpu:
         # Strategy 2: Probe disabled, native events with CPU ID
         native_tid_to_name = events.get('_native_tid_to_name', {})
         cpu_segs, thread_segs, thread_name_map = _build_native_segments_no_probe(
-            native_in, native_out, native_tid_to_name, total_duration)
+            native_in, native_out, native_tid_to_name, total_duration, n_cpus)
         _merge_probe_names(thread_name_map, events.get('_thread_names', {}))
 
     elif thread_cpu:
@@ -314,14 +342,14 @@ def build_trace_data(path: str, events: dict) -> TraceData:
     elif native_in and native_out and tid_map_events:
         # Strategy 4: Legacy native + probe TID map, no CPU ID
         cpu_segs, thread_segs = _build_native_segments(
-            native_in, native_out, tid_to_idx, total_duration)
+            native_in, native_out, tid_to_idx, total_duration, n_cpus)
         thread_name_map = _build_thread_name_map(thread_cpu, trace_names, thread_prio)
 
     elif native_in and native_out:
         # Strategy 5: Legacy native without probe, no CPU ID
         native_tid_to_name = events.get('_native_tid_to_name', {})
         cpu_segs, thread_segs, thread_name_map = _build_native_segments_no_probe(
-            native_in, native_out, native_tid_to_name, total_duration)
+            native_in, native_out, native_tid_to_name, total_duration, n_cpus)
         _merge_probe_names(thread_name_map, events.get('_thread_names', {}))
 
     else:
@@ -329,10 +357,13 @@ def build_trace_data(path: str, events: dict) -> TraceData:
         cpu_segs, thread_segs, thread_name_map = {}, {}, {}
 
     # ── Build Segment objects ─────────────────────────────────────────────────
+    # Iterate over cpu_segs.keys() — not range(n_cpus) — so we only create
+    # Segments for CPUs that actually have data.  This is correct for all
+    # strategies and handles sparse cpu_id spaces (e.g. cpu_id 0 and 2 only).
     segments: List[Segment] = []
 
-    for cpu_id in range(NUM_CPUS):
-        for start, dur, tidx in cpu_segs.get(cpu_id, []):
+    for cpu_id, segs in cpu_segs.items():
+        for start, dur, tidx in segs:
             label = thread_name_map.get(tidx, f'Thread {tidx}')
             segments.append(Segment(
                 start_time=start,
@@ -356,4 +387,5 @@ def build_trace_data(path: str, events: dict) -> TraceData:
         thread_segments=thread_segs,
         total_duration=total_duration,
         thread_name_map=thread_name_map,
+        n_cpus=n_cpus,
     )

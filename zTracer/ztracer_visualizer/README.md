@@ -92,7 +92,7 @@ ztracer_visualizer/
     │   ├── parsers/         # CTF line tokenizer + segment-building strategies
     │   └── analytics/       # HeapReplayer, ExecutionProfiler
     ├── application/         # Use cases, services, and providers
-    │   ├── providers/       # TraceProvider, AnalyzerProvider, LiveProvider
+    │   ├── providers/       # AnalyzerProvider, BaseProvider, LiveProvider
     │   ├── services/        # LayoutManager (SSoT workspace state)
     │   └── use_cases/       # LoadTrace, SaveLayout, ResetLayout
     ├── infrastructure/      # I/O adapters
@@ -118,6 +118,8 @@ cd zTracer/ztracer_visualizer
 python core/tests/domain/test_parsers.py -v
 python core/tests/domain/test_analytics.py -v
 python core/tests/domain/test_thread_state.py -v
+python core/tests/domain/test_call_chain_ledger.py -v
+python core/tests/domain/test_live_fixes.py -v
 python core/tests/application/test_layout_manager.py -v
 ```
 

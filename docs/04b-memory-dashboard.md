@@ -7,18 +7,19 @@
 ## Table of Contents
 
 1. [Overview](#1-overview)
-2. [Component Hierarchy](#2-component-hierarchy)
-3. [Quadrant A — Per-Thread Stack Usage](#3-quadrant-a--per-thread-stack-usage)
-4. [Quadrant B — Per-Thread Heap Usage](#4-quadrant-b--per-thread-heap-usage)
-5. [Quadrant C — Memory Slab Graph](#5-quadrant-c--memory-slab-graph)
-6. [Quadrant D — Dynamic RAM Graph](#6-quadrant-d--dynamic-ram-graph)
-7. [System Overview Panel](#7-system-overview-panel)
-8. [Chart Widget — Shared Rendering Engine](#8-chart-widget--shared-rendering-engine)
-9. [HeapReplayer — Domain Analytics](#9-heapreplayer--domain-analytics)
-10. [Relationship with the Heap Profiler](#10-relationship-with-the-heap-profiler)
-11. [Configuration Reference](#11-configuration-reference)
-12. [Diagnostic Workflows](#12-diagnostic-workflows)
-13. [Troubleshooting](#13-troubleshooting)
+2. [Probe-Side Data Collection](#2-probe-side-data-collection)
+3. [Component Hierarchy](#3-component-hierarchy)
+4. [Quadrant A — Per-Thread Stack Usage](#4-quadrant-a--per-thread-stack-usage)
+5. [Quadrant B — Per-Thread Heap Usage](#5-quadrant-b--per-thread-heap-usage)
+6. [Quadrant C — Memory Slab Graph](#6-quadrant-c--memory-slab-graph)
+7. [Quadrant D — Dynamic RAM Graph](#7-quadrant-d--dynamic-ram-graph)
+8. [System Overview Panel](#8-system-overview-panel)
+9. [Chart Widget — Shared Rendering Engine](#9-chart-widget--shared-rendering-engine)
+10. [HeapReplayer — Domain Analytics](#10-heapreplayer--domain-analytics)
+11. [Relationship with the Heap Profiler](#11-relationship-with-the-heap-profiler)
+12. [Configuration Reference](#12-configuration-reference)
+13. [Diagnostic Workflows](#13-diagnostic-workflows)
+14. [Troubleshooting](#14-troubleshooting)
 
 ---
 
@@ -48,7 +49,94 @@ utilization across the entire Zephyr RTOS trace. It is a full port of the legacy
 
 ---
 
-## 2. Component Hierarchy
+## 2. Probe-Side Data Collection
+
+All Memory Dashboard data is emitted by `ztracer_probe_mod.c` every
+`CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` (default 1000 ms), except
+per-thread heap events which are pushed on every `k_malloc` / `k_free` call.
+
+### 2.1 Events
+
+| Event | arg0 | arg1 | Mode | Zephyr API / Source |
+|---|---|---|---|---|
+| `perf_heap_alloc` | 0 | allocated bytes | Poll | `sys_heap_runtime_stats_get()` |
+| `perf_heap_free` | 0 | free bytes | Poll | same |
+| `perf_heap_max` | 0 | peak bytes (HWM) | Poll | same |
+| `perf_heap_pool` | pool_size bytes | 0 | Poll | `CONFIG_HEAP_MEM_POOL_SIZE` |
+| `perf_slab_used` | slab_idx | used blocks | Poll | `k_mem_slab_num_used_get()` |
+| `perf_slab_free` | slab_idx | free blocks | Poll | `k_mem_slab_num_free_get()` |
+| `perf_slab_max` | slab_idx | peak blocks | Poll | `k_mem_slab_max_used_get()` |
+| `perf_slab_info` | slab_idx | num_blocks total | Poll | `used + free` |
+| `perf_stack_alloc` | thread_idx | allocated bytes | Poll | `stack_info.size` |
+| `perf_thread_stack` | thread_idx | HWM bytes | Poll | `k_thread_stack_space_get()` |
+| `perf_phys_ram` | static used | static free | Poll | linker `_end`, `__text_region_start` |
+| `perf_rom_image` | binary_size | total_rom | Poll | `__rodata_region_end` (non-XIP) |
+| `perf_rom_used` | flash used | flash free | Poll | same (XIP) |
+| `perf_mmu_status` | 1/0 (on/off) | page size | Poll | `CONFIG_MMU_PAGE_SIZE` |
+| `perf_vas_pas` | VAS bytes | PAS bytes | Poll | `CONFIG_KERNEL_VM_SIZE` |
+| `perf_heap_tid_alloc` | tid lo32 | size bytes | **Push** | `__wrap_k_malloc` |
+| `perf_heap_tid_free` | tid lo32 | size bytes | **Push** | `__wrap_k_free` |
+
+### 2.2 Probe Code Snippets
+
+**Heap stats (section 5 of the monitor loop):**
+```c
+if (sys_heap_runtime_stats_get(&_system_heap, &heap) == 0) {
+        emit("perf_heap_alloc", 0U, heap.allocated_bytes);
+        emit("perf_heap_free",  0U, heap.free_bytes);
+        emit("perf_heap_max",   0U, heap.max_allocated_bytes);
+        emit("perf_heap_pool",  CONFIG_HEAP_MEM_POOL_SIZE, 0U);
+}
+```
+
+**Slab stats (section 6 — iterates all slabs via linker section):**
+```c
+STRUCT_SECTION_FOREACH(k_mem_slab, slab) {
+        uint32_t used  = k_mem_slab_num_used_get(slab);
+        uint32_t free  = k_mem_slab_num_free_get(slab);
+        emit("perf_slab_used", slab_idx, used);
+        emit("perf_slab_free", slab_idx, free);
+        emit("perf_slab_info", slab_idx, used + free);   /* total capacity */
+        slab_idx++;
+}
+```
+
+**Stack HWM (per thread, section 4):**
+```c
+if (k_thread_stack_space_get(tid, &unused) == 0) {
+        uint32_t sz   = ((struct k_thread *)tid)->stack_info.size;
+        uint32_t used = sz - (uint32_t)unused;
+        emit("perf_stack_alloc",  i, sz);
+        emit("perf_thread_stack", i, used);   /* high-watermark, not live SP */
+}
+```
+
+### 2.3 Key Design Notes
+
+- **Poll vs Push:** All memory stats are polled on a timer. Per-thread heap events
+  (`perf_heap_tid_alloc/free`) are push events emitted by `__wrap_k_malloc/free` via
+  the GCC/LD `--wrap` linker mechanism — zero application code changes required.
+- **Stack HWM:** `k_thread_stack_space_get()` uses the stack fill pattern to compute
+  unused space. The result is a high-watermark, not an instantaneous stack pointer sample.
+- **`block_size` not available:** `struct k_mem_slab` does not expose `block_size` through
+  the Zephyr v4.3.0 public API. The visualizer uses a hardcoded 64 B default for byte
+  conversion. `perf_slab_info` provides the exact block count instead.
+- **Non-XIP binary size:** `perf_rom_image.arg0` is the `.text + .rodata` size in RAM —
+  not Flash consumption. Flash is not used at runtime in non-XIP builds.
+
+### 2.4 Required Kconfig
+
+| Option | Purpose |
+|---|---|
+| `CONFIG_SYS_HEAP_RUNTIME_STATS=y` | Enables `sys_heap_runtime_stats_get()` |
+| `CONFIG_HEAP_MEM_POOL_SIZE > 0` | Required for heap events |
+| `CONFIG_MEM_SLAB_TRACE_MAX_UTILIZATION=y` | Enables `perf_slab_max` |
+| `CONFIG_INIT_STACKS=y` | Enables stack fill pattern → `k_thread_stack_space_get()` |
+| `CONFIG_FRAME_POINTER=y` | Enables per-thread heap push events |
+
+---
+
+## 3. Component Hierarchy
 
 ```
 MainWindow
@@ -81,9 +169,9 @@ MainWindow
 
 ---
 
-## 3. Quadrant A — Per-Thread Stack Usage
+## 4. Quadrant A — Per-Thread Stack Usage
 
-### 3.1 Purpose
+### 4.1 Purpose
 
 Tracks the stack runtime usage for each thread over time. Enables identification
 of threads approaching their allocated stack size, which can cause stack overflow and
@@ -92,7 +180,7 @@ silent memory corruption.
 <img width="959" height="316" alt="image" src="https://github.com/user-attachments/assets/643de624-2690-458b-8544-1ae97ba12e1a" />
 
 
-### 3.2 Data Sources
+### 4.2 Data Sources
 
 ```python
 # core/domain/models/trace.py
@@ -114,7 +202,7 @@ def thread_stack_alloc_events(self) -> List[tuple]:
 **Backward compatibility:** `thread_stack_alloc_events` tries three event name variants
 to support different firmware versions. Do not remove any variant.
 
-### 3.3 Derived Metrics
+### 4.3 Derived Metrics
 
 ```python
 # core/domain/models/trace.py
@@ -130,7 +218,7 @@ def thread_stack_at_ts(self, thread_idx: int, ts: float) -> Optional[int]:
     return vals[-1][1] if vals else None
 ```
 
-### 3.4 UI Components
+### 4.4 UI Components
 
 **`_StackThreadSelector`:**
 - Fixed width: 190 px.
@@ -145,7 +233,7 @@ self._stack_top_combo.addItems(['Top 5', 'Top 10', 'Top 15', 'All'])
 ```
 Limits the chart to the N threads with the highest peak stack usage.
 
-### 3.5 Stack Pressure Analysis
+### 4.5 Stack Pressure Analysis
 
 - **Overflow risk:** If `thread_latest_stack(tid)` approaches `thread_latest_stack_alloc(tid)`,
   the thread is at risk of stack overflow.
@@ -154,7 +242,7 @@ Limits the chart to the N threads with the highest peak stack usage.
 
 ---
 
-## 4. Quadrant B — Per-Thread Heap Usage
+## 5. Quadrant B — Per-Thread Heap Usage
 
 ### 4.1 Purpose
 
@@ -229,7 +317,7 @@ def thread_heap_peak_by_idx(self, thread_idx: int) -> Optional[int]:
 
 ---
 
-## 5. Quadrant C — Memory Slab Graph
+## 6. Quadrant C — Memory Slab Graph
 
 ### 5.1 Purpose
 
@@ -284,7 +372,7 @@ This is a display-only constant used for approximate byte conversion in tooltips
 
 ---
 
-## 6. Quadrant D — Dynamic RAM Graph
+## 7. Quadrant D — Dynamic RAM Graph
 
 ### 6.1 Purpose
 
@@ -349,37 +437,42 @@ independently.
 
 ---
 
-## 7. System Overview Panel
+## 8. System Overview Panel
 
 ### 7.1 Purpose
 
-A scrollable panel at the bottom of the Memory Dashboard that displays high-density
-system-level memory metrics in bright, readable text.
+A collapsible `QTreeView` at the bottom of the Memory Dashboard. Metrics are grouped
+into categories (Physical Memory, Heap, Stacks, Memory Slabs, MMU & Paging, Flash/ROM,
+Trace Quality). Each row shows **Metric | Value | Detail | Status** (✅ / ⚠ / ❌).
+A headline strip above the tree shows the at-a-glance summary.
 
 <img width="707" height="271" alt="image" src="https://github.com/user-attachments/assets/a4880bd5-a254-4998-97bc-4b4e748531fb" />
 
 
 ### 7.2 Metrics Displayed
 
-| Metric | Source | Description |
-|--------|--------|-------------|
-| Physical RAM used | `phys_ram_used` | Last reported physical RAM usage |
-| Physical RAM free | `phys_ram_free` | Last reported physical RAM free |
-| Physical RAM total | `phys_ram_total` | `used + free` |
-| ROM binary size | `rom_binary_size` | From `perf_rom_image` or `perf_rom_used` |
-| ROM total | `rom_total` | From `perf_rom_image`, `perf_rom_phys`, or `perf_rom_used` |
-| ROM free | `rom_free` | `rom_total - rom_binary_size` |
-| XIP build | `is_xip_build` | `True` if `perf_rom_used` events present |
-| MMU enabled | `mmu_enabled` | From `perf_mmu_status` |
-| MMU page size | `mmu_page_size` | From `perf_mmu_status` (default: 4096) |
-| HW stack protection | `hw_stack_protection` | From `perf_guard_band_size` |
-| Guard band total | `guard_band_total` | `guard_band_count × guard_band_size` |
-| VAS size | `vas_size` | Virtual address space size |
-| PAS size | `pas_size` | Physical address space size |
-| Demand paging enabled | `demand_paging_enabled` | From `perf_page_faults` |
-| Total page faults | `total_page_faults` | From `perf_page_faults` |
-| Free page frames | `free_page_frames` | From `perf_page_frames` |
-| Total page frames | `total_page_frames` | From `perf_page_frames` |
+**Physical Memory:** Total RAM, static image, free at boot, RAM utilization %
+
+**Heap:** Pool size (exact from `perf_heap_pool`, or estimated), peak allocated, current allocated, HWM, free (last), allocation rate, net leaked bytes
+
+**Stacks:** Total allocated, peak used, worst headroom (thread name), over-provisioned, guard bands
+
+**Memory Slabs:** Peak used %, free, capacity; per-slab block count when `perf_slab_info` is available
+
+**MMU & Paging:** MMU on/off, HW stack guard, demand paging, page faults
+
+**Flash / ROM:** Build variant (XIP/non-XIP), binary image, flash used/free
+
+**Trace Quality:** Duration, total events, event rate, active threads
+
+**Status thresholds:**
+
+| Metric | ⚠ Warn | ❌ Crit |
+|--------|--------|--------|
+| RAM utilization | 75% | 90% |
+| Heap efficiency | 60% | 85% |
+| Slab utilization | 70% | 90% |
+| Stack headroom | < 15% | < 7.5% |
 
 ### 7.3 ROM / Flash Accessors
 
@@ -427,7 +520,7 @@ def guard_band_total(self) -> int:
 
 ---
 
-## 8. Chart Widget — Shared Rendering Engine
+## 9. Chart Widget — Shared Rendering Engine
 
 ### 8.1 `_ChartWidget`
 
@@ -496,7 +589,7 @@ Used in the System Overview panel for proportional memory map visualization:
 
 ---
 
-## 9. HeapReplayer — Domain Analytics
+## 10. HeapReplayer — Domain Analytics
 
 **Source file:** `core/domain/analytics/heap_replayer.py`
 
@@ -565,7 +658,7 @@ def _refresh_heap_chart(self):
 
 ---
 
-## 10. Relationship with the Heap Profiler
+## 11. Relationship with the Heap Profiler
 
 The Memory Dashboard and the Heap Profiler are complementary views of the same underlying
 heap allocation data:
@@ -587,9 +680,12 @@ heap allocation data:
 
 ---
 
-## 11. Configuration Reference
+## 12. Configuration Reference
 
-### 11.1 Color Constants (memory_dashboard.py)
+### 11.1 Color Constants (dark_theme.py)
+
+> **Note:** All `*_COLOR` constants live in `dark_theme.py`, not `memory_dashboard.py`.
+> `memory_dashboard.py` imports them from there.
 
 | Constant | Value | Description |
 |----------|-------|-------------|
@@ -619,15 +715,15 @@ heap allocation data:
 
 | Quadrant | Required Events | Probe Config |
 |----------|----------------|--------------|
-| A (Stack) | `perf_thread_stack`, `perf_stack_alloc` | `CONFIG_THREAD_STACK_INFO=y` |
-| B (Heap) | `perf_heap_tid_alloc`, `perf_heap_tid_free` | `CONFIG_ZTRACER_PROBE=y` |
-| C (Slab) | `perf_slab_used`, `perf_slab_free`, `perf_slab_max` | `CONFIG_ZTRACER_PROBE=y` |
-| D (RAM) | `perf_heap_alloc`, `perf_phys_ram` | `CONFIG_ZTRACER_PROBE=y` |
-| System Overview | `perf_phys_ram`, `perf_rom_*`, `perf_mmu_status`, `perf_guard_band_size`, `perf_vas_pas`, `perf_page_*` | `CONFIG_ZTRACER_PROBE=y` |
+| A (Stack) | `perf_thread_stack`, `perf_stack_alloc` | `CONFIG_INIT_STACKS=y` |
+| B (Heap) | `perf_heap_tid_alloc`, `perf_heap_tid_free` | `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` |
+| C (Slab) | `perf_slab_used`, `perf_slab_free`, `perf_slab_max` | `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` |
+| D (RAM) | `perf_heap_alloc`, `perf_phys_ram` | `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` |
+| System Overview | `perf_phys_ram`, `perf_rom_*`, `perf_mmu_status`, `perf_guard_band`, `perf_vas_pas`, `perf_page_*` | `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` |
 
 ---
 
-## 12. Diagnostic Workflows
+## 13. Diagnostic Workflows
 
 ### 12.1 Stack Overflow Risk
 
@@ -673,7 +769,7 @@ heap allocation data:
 
 ---
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 ### 13.1 Quadrant A Shows No Stack Data
 
@@ -681,7 +777,7 @@ heap allocation data:
 
 **Cause:** The trace does not contain `perf_thread_stack` events.
 
-**Fix:** Ensure `CONFIG_THREAD_STACK_INFO=y` and `CONFIG_ZTRACER_PROBE=y` in `prj.conf`.
+**Fix:** Ensure `CONFIG_INIT_STACKS=y` and `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` in `prj.conf`.
 The probe must run for at least one sampling period (default 2000 ms).
 
 ### 13.2 Quadrant B Shows No Heap Data
@@ -690,7 +786,7 @@ The probe must run for at least one sampling period (default 2000 ms).
 
 **Cause:** The trace does not contain `perf_heap_tid_alloc` events.
 
-**Fix:** Ensure `CONFIG_ZTRACER_PROBE=y` and `CONFIG_HEAP_MEM_POOL_SIZE > 0` in `prj.conf`.
+**Fix:** Ensure `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` and `CONFIG_HEAP_MEM_POOL_SIZE > 0` in `prj.conf`.
 
 ### 13.3 System Overview Shows "N/A" for All Metrics
 
@@ -699,7 +795,7 @@ The probe must run for at least one sampling period (default 2000 ms).
 **Cause:** The trace does not contain `perf_phys_ram`, `perf_rom_*`, or `perf_mmu_status`
 events.
 
-**Fix:** Ensure `CONFIG_ZTRACER_PROBE=y` in `prj.conf`. These events are emitted by the
+**Fix:** Ensure `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` in `prj.conf`. These events are emitted by the
 probe's periodic sampling loop.
 
 ### 13.4 Heap Outstanding Bytes Goes Negative

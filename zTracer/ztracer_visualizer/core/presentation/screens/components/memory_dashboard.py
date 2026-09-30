@@ -22,13 +22,14 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, QPointF, Signal
+from PySide6.QtCore import Qt, QPointF, Signal, QAbstractItemModel, QModelIndex
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF,
 )
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QScrollArea, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
+    QTreeView, QHeaderView,
 )
 
 from core.domain.models.trace import TraceData
@@ -424,6 +425,160 @@ class _StackedBarWidget(QWidget):
             if x_leg > W - 50: break
 
 
+# ── System Overview thresholds ────────────────────────────────────────────────
+_TH_RAM_WARN,  _TH_RAM_CRIT   = 75.0, 90.0
+_TH_HEAP_WARN, _TH_HEAP_CRIT  = 60.0, 85.0
+_TH_SLAB_WARN, _TH_SLAB_CRIT  = 70.0, 90.0
+_TH_STACK_HEADROOM_WARN        = 0.15   # <15% remaining → warn
+_TH_FRAG_WARN                  = 40.0
+
+_STATUS_OK   = '✅'
+_STATUS_WARN = '⚠'
+_STATUS_ERR  = '❌'
+_STATUS_INFO = '—'
+
+_COL_METRIC, _COL_VALUE, _COL_DETAIL, _COL_STATUS = range(4)
+_SYS_TREE_QSS = (
+    f'QTreeView {{ background: {BG_DARK}; color: {TEXT_COLOR}; '
+    f'font-family: monospace; font-size: 8pt; border: none; '
+    f'gridline-color: {SEP_COLOR}; show-decoration-selected: 1; }}'
+    f'QTreeView::item {{ padding: 2px 4px; }}'
+    f'QTreeView::item:selected {{ background: {BG_PANEL}; color: {GOLD}; }}'
+    f'QHeaderView::section {{ background: {BG_PANEL}; color: {DIM_COLOR}; '
+    f'font-size: 8pt; font-weight: bold; border: none; '
+    f'border-right: 1px solid {SEP_COLOR}; border-bottom: 2px solid {GOLD}; '
+    f'padding: 4px 6px; }}'
+)
+
+
+class _SysNode:
+    """Lightweight node for the System Overview tree."""
+    __slots__ = ('metric', 'value', 'detail', 'status', 'color', 'children', 'parent')
+
+    def __init__(self, metric: str, value: str = '', detail: str = '',
+                 status: str = _STATUS_INFO, color: str = TEXT_COLOR,
+                 parent: '_SysNode' = None):
+        self.metric   = metric
+        self.value    = value
+        self.detail   = detail
+        self.status   = status
+        self.color    = color
+        self.children: list = []
+        self.parent   = parent
+
+    def add(self, *args, **kwargs) -> '_SysNode':
+        child = _SysNode(*args, parent=self, **kwargs)
+        self.children.append(child)
+        return child
+
+
+class _SystemOverviewModel(QAbstractItemModel):
+    """Two-level tree model for the System Overview panel.
+
+    Top-level items = category rows (Physical Memory, Heap, Stacks, …).
+    Children = individual metric rows.
+
+    Columns: Metric | Value | Detail | Status
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._roots: list = []
+
+    def load(self, roots: list) -> None:
+        self.beginResetModel()
+        self._roots = roots
+        self.endResetModel()
+
+    # ── QAbstractItemModel interface ──────────────────────────────────────
+
+    def index(self, row: int, col: int, parent=QModelIndex()) -> QModelIndex:
+        if not self.hasIndex(row, col, parent):
+            return QModelIndex()
+        if not parent.isValid():
+            if row < len(self._roots):
+                return self.createIndex(row, col, self._roots[row])
+            return QModelIndex()
+        parent_node: _SysNode = parent.internalPointer()
+        if row < len(parent_node.children):
+            return self.createIndex(row, col, parent_node.children[row])
+        return QModelIndex()
+
+    def parent(self, index: QModelIndex) -> QModelIndex:
+        if not index.isValid():
+            return QModelIndex()
+        node: _SysNode = index.internalPointer()
+        if node.parent is None:
+            return QModelIndex()
+        grandparent = node.parent.parent
+        if grandparent is None:
+            try:
+                row = self._roots.index(node.parent)
+            except ValueError:
+                return QModelIndex()
+        else:
+            try:
+                row = grandparent.children.index(node.parent)
+            except ValueError:
+                return QModelIndex()
+        return self.createIndex(row, 0, node.parent)
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        if not parent.isValid():
+            return len(self._roots)
+        node: _SysNode = parent.internalPointer()
+        return len(node.children)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return 4
+
+    def hasChildren(self, parent=QModelIndex()) -> bool:
+        if not parent.isValid():
+            return bool(self._roots)
+        node: _SysNode = parent.internalPointer()
+        return bool(node.children)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return ['Metric', 'Value', 'Detail', 'Status'][section]
+        return None
+
+    def data(self, index: QModelIndex, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        node: _SysNode = index.internalPointer()
+        col = index.column()
+
+        if role == Qt.DisplayRole:
+            if col == _COL_METRIC: return node.metric
+            if col == _COL_VALUE:  return node.value
+            if col == _COL_DETAIL: return node.detail
+            if col == _COL_STATUS: return node.status
+
+        if role == Qt.ForegroundRole:
+            if col == _COL_STATUS:
+                if node.status == _STATUS_OK:   return QBrush(QColor('#3fb950'))
+                if node.status == _STATUS_WARN: return QBrush(QColor('#e3b341'))
+                if node.status == _STATUS_ERR:  return QBrush(QColor('#f85149'))
+                return QBrush(QColor(DIM_COLOR))
+            if col == _COL_VALUE:
+                return QBrush(QColor(node.color))
+            if node.parent is None:
+                return QBrush(QColor(GOLD))
+            return QBrush(QColor(TEXT_COLOR))
+
+        if role == Qt.FontRole:
+            f = QFont('monospace', 8)
+            if node.parent is None:
+                f.setBold(True)
+            return f
+
+        if role == Qt.BackgroundRole:
+            return QBrush(QColor(BG_DARK))
+
+        return None
+
+
 # ── Main Memory Dashboard ─────────────────────────────────────────────────────
 class MemoryDashboard(QWidget):
     """
@@ -460,7 +615,7 @@ class MemoryDashboard(QWidget):
 
         # Title bar
         self._title_bar = QLabel(
-            '  \U0001f9e0  Memory Dashboard  \u2014  '
+            'Memory Dashboard  \u2014  '
             'Stack \u00b7 Heap \u00b7 Slab \u00b7 Dynamic RAM \u00b7 System')
         self._title_bar.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 11pt; '
@@ -546,7 +701,7 @@ class MemoryDashboard(QWidget):
         q2_inner.setStyleSheet(f'background: {BG_PANEL}; border: none;')
         q2_vbox = QVBoxLayout(q2_inner)
         q2_vbox.setContentsMargins(4, 4, 4, 4); q2_vbox.setSpacing(3)
-        q2_hdr = QLabel('  Per-Thread Heap Usage  [current outstanding bytes]')
+        q2_hdr = QLabel('  Per-Thread Heap Usage')
         q2_hdr.setStyleSheet(
             f'color: {GOLD}; font-weight: bold; font-size: 9pt; '
             f'background: {BG_HEADER}; padding: 4px 6px; border: none; border-radius: 2px;')
@@ -623,18 +778,48 @@ class MemoryDashboard(QWidget):
         sys_outer.setStyleSheet(f'background: {BG_PANEL}; border: none;')
         sys_vbox = QVBoxLayout(sys_outer)
         sys_vbox.setContentsMargins(8, 6, 8, 6); sys_vbox.setSpacing(4)
-        sys_hdr = QLabel('  \U0001f4ca  System Overview')
+
+        sys_top_row = QWidget()
+        sys_top_row.setStyleSheet(f'background: {BG_HEADER}; border: none;')
+        sys_top_hl = QHBoxLayout(sys_top_row)
+        sys_top_hl.setContentsMargins(8, 5, 8, 5)
+        sys_hdr = QLabel('System Overview')
         sys_hdr.setStyleSheet(
-            f'color: {GOLD}; font-weight: bold; font-size: 10pt; '
-            f'background: {BG_HEADER}; padding: 5px 8px; border: none; border-radius: 2px;')
-        sys_vbox.addWidget(sys_hdr)
-        self._sys_overview = QLabel('System overview will appear after loading trace.')
-        self._sys_overview.setWordWrap(True)
-        self._sys_overview.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self._sys_overview.setStyleSheet(
-            f'color: {_STAT_TEXT}; font-size: 9pt; font-family: monospace; '
-            f'border: none; padding: 6px 8px; line-height: 180%;')
-        sys_vbox.addWidget(self._sys_overview)
+            f'color: {GOLD}; font-weight: bold; font-size: 10pt; border: none;')
+        sys_top_hl.addWidget(sys_hdr)
+        sys_top_hl.addStretch()
+        self._sys_headline = QLabel('Load a trace to see system metrics.')
+        self._sys_headline.setStyleSheet(
+            f'color: {DIM_COLOR}; font-size: 8pt; font-family: monospace; border: none;')
+        sys_top_hl.addWidget(self._sys_headline)
+        sys_vbox.addWidget(sys_top_row)
+
+        self._sys_model = _SystemOverviewModel()
+        self._sys_tree = QTreeView()
+        self._sys_tree.setModel(self._sys_model)
+        self._sys_tree.setStyleSheet(_SYS_TREE_QSS)
+        self._sys_tree.setUniformRowHeights(True)
+        self._sys_tree.setAnimated(False)
+        self._sys_tree.setAlternatingRowColors(False)
+        self._sys_tree.setSelectionBehavior(QTreeView.SelectRows)
+        self._sys_tree.setSelectionMode(QTreeView.SingleSelection)
+        self._sys_tree.setEditTriggers(QTreeView.NoEditTriggers)
+        self._sys_tree.setRootIsDecorated(True)
+        self._sys_tree.setIndentation(14)
+        self._sys_tree.setShowGrid = lambda *_: None   # QTreeView has no setShowGrid
+        self._sys_tree.header().setVisible(True)
+        self._sys_tree.header().setDefaultSectionSize(80)
+        self._sys_tree.header().setMinimumSectionSize(36)
+        sys_hdr_view = self._sys_tree.header()
+        # Metric stretches; Value/Detail/Status are independently resizable
+        sys_hdr_view.setSectionResizeMode(_COL_METRIC, QHeaderView.Stretch)
+        sys_hdr_view.setSectionResizeMode(_COL_VALUE,  QHeaderView.Interactive)
+        sys_hdr_view.setSectionResizeMode(_COL_DETAIL, QHeaderView.Interactive)
+        sys_hdr_view.setSectionResizeMode(_COL_STATUS, QHeaderView.Interactive)
+        sys_hdr_view.resizeSection(_COL_VALUE,  95)
+        sys_hdr_view.resizeSection(_COL_DETAIL, 170)
+        sys_hdr_view.resizeSection(_COL_STATUS, 36)
+        sys_vbox.addWidget(self._sys_tree, stretch=1)
 
         _splitter.addWidget(_grid_widget)
         _splitter.addWidget(_scroll_wrap(sys_outer))
@@ -688,14 +873,8 @@ class MemoryDashboard(QWidget):
     # ── Private build methods ───────────────────────────────────────────────
     def _update_title_badge(self, td: TraceData) -> None:
         if td.mmu_enabled:
-            badge = (f'  \U0001f9e0  Memory Dashboard  \u2014  '
-                     f'Stack \u00b7 Heap \u00b7 Slab \u00b7 Dynamic RAM \u00b7 System'
-                     f'    [\U0001f512 MMU: ON | {_fmt_bytes(td.mmu_page_size)} pages'
-                     + (' | HW Stack Guard' if td.hw_stack_protection else '') + ']')
-        else:
-            badge = (f'  \U0001f9e0  Memory Dashboard  \u2014  '
-                     f'Stack \u00b7 Heap \u00b7 Slab \u00b7 Dynamic RAM \u00b7 System'
-                     f'    [MMU: OFF | Flat Physical Memory]')
+            badge = (f'Memory Dashboard  \u2014  '
+                     f'Stack \u00b7 Heap \u00b7 Slab \u00b7 Dynamic RAM \u00b7 System')
         self._title_bar.setText(badge)
 
     def _build_stack_chart(self, td: TraceData, t_end: float) -> None:
@@ -887,58 +1066,230 @@ class MemoryDashboard(QWidget):
             if s > peak.get(tidx, 0): peak[tidx] = s
         return sum(peak.values())
 
+    @staticmethod
+    def _status(val: float, warn: float, crit: float,
+                invert: bool = False) -> str:
+        """Return a status glyph. invert=True means higher is better (e.g. headroom)."""
+        if invert:
+            if val < crit:  return _STATUS_ERR
+            if val < warn:  return _STATUS_WARN
+            return _STATUS_OK
+        if val >= crit:  return _STATUS_ERR
+        if val >= warn:  return _STATUS_WARN
+        return _STATUS_OK
+
     def _build_system_overview(self, td: TraceData) -> None:
-        SEP = '\u2500' * 68
-        NL  = '\n'
-        lines = [SEP]
+        """Build the System Overview tree model from TraceData.
+
+        Tier-1 metrics only — all derivable from existing events, no firmware change.
+        """
+        roots = []
+
+        # ── Physical Memory ───────────────────────────────────────────────────
         phys_total = td.phys_ram_total or 0
         phys_used  = td.phys_ram_used  or 0
         phys_free  = td.phys_ram_free  or 0
-        lines.append(f'  Physical RAM   :  {_fmt_bytes(phys_total)} total')
-        lines.append(f'                    {_fmt_bytes(phys_used)} static image  |  {_fmt_bytes(phys_free)} free at boot')
-        lines.append(NL)
-        binary_size = td.rom_binary_size or 0
-        if binary_size > 0:
-            lines.append(f'  Binary Image   :  {_fmt_bytes(binary_size)}  (.text + .rodata)')
-            lines.append(NL)
-        variant = 'XIP  (code in Flash, data in RAM)' if td.is_xip_build else 'Non-XIP  (code + data both in RAM)'
-        lines.append(f'  Build Variant  :  {variant}')
-        lines.append(NL)
-        if td.mmu_enabled:
-            guard_str = '  |  HW Stack Guard: ON' if td.hw_stack_protection else ''
-            lines.append(f'  MMU            :  ON  |  Page size: {_fmt_bytes(td.mmu_page_size)}{guard_str}')
-        else:
-            lines.append('  MMU            :  OFF  |  Flat physical memory')
-        lines.append(NL)
+        ram_pct    = phys_used * 100.0 / max(phys_total, 1)
+
+        cat_ram = _SysNode('Physical Memory')
+        cat_ram.add('Total RAM',       _fmt_bytes(phys_total), '', _STATUS_INFO, GOLD)
+        cat_ram.add('Static image',    _fmt_bytes(phys_used),
+                    f'{ram_pct:.1f}% of total',
+                    self._status(ram_pct, _TH_RAM_WARN, _TH_RAM_CRIT))
+        cat_ram.add('Free at boot',    _fmt_bytes(phys_free),
+                    f'{100.0 - ram_pct:.1f}% of total',
+                    self._status(100.0 - ram_pct, _TH_RAM_WARN, _TH_RAM_CRIT, invert=True))
+        cat_ram.add('RAM utilization', f'{ram_pct:.1f}%', '',
+                    self._status(ram_pct, _TH_RAM_WARN, _TH_RAM_CRIT))
+        roots.append(cat_ram)
+
+        # ── Heap ──────────────────────────────────────────────────────────────
+        # Use exact pool size from perf_heap_pool (Tier-2 firmware) if available;
+        # fall back to phys_ram_total / 2 estimate for old traces.
+        heap_pool   = td.heap_pool_size or max((td.phys_ram_total or 0) // 2, 1)
+        heap_events = td.heap_alloc_events
+        heap_peak   = max((v for _, _, v in heap_events), default=0)
+        heap_cur    = heap_events[-1][2] if heap_events else 0
+        heap_hwm_ev = td.heap_max_events
+        heap_hwm    = max((v for _, _, v in heap_hwm_ev), default=0)
+        heap_free_ev = td.heap_free_events
+        heap_free_last = heap_free_ev[-1][2] if heap_free_ev else 0
+        heap_pct    = heap_peak * 100.0 / max(heap_hwm, 1) if heap_hwm else 0.0
+
+        # Allocation rate and net leak
+        n_alloc = len(td.thread_heap_alloc_events)
+        n_free  = len(td.thread_heap_free_events)
+        dur     = max(td.total_duration, 1.0)
+        alloc_rate = n_alloc / dur
+        net_leaked = max(0, sum(s for _, _, s in td.thread_heap_alloc_events)
+                         - sum(s for _, _, s in td.thread_heap_free_events))
+
+        cat_heap = _SysNode('Heap')
+        heap_efficiency = heap_peak * 100.0 / max(heap_pool, 1)
+        cat_heap.add('Pool size',      _fmt_bytes(heap_pool),
+                     'CONFIG_HEAP_MEM_POOL_SIZE', _STATUS_INFO, GOLD)
+        cat_heap.add('Peak allocated', _fmt_bytes(heap_peak),
+                     f'{heap_efficiency:.1f}% of pool',
+                     self._status(heap_efficiency, _TH_HEAP_WARN, _TH_HEAP_CRIT))
+        cat_heap.add('High-watermark', _fmt_bytes(heap_hwm), '', _STATUS_INFO, GOLD)
+        leak_status = _STATUS_ERR if net_leaked > 0 else _STATUS_OK
+        cat_heap.add('Net leaked',        _fmt_bytes(net_leaked),
+                     f'{n_alloc - n_free} unfreed allocs',
+                     leak_status,
+                     '#f85149' if net_leaked > 0 else '#3fb950')
+        roots.append(cat_heap)
+
+        # ── Stacks ────────────────────────────────────────────────────────────
+        stack_events = td.thread_stack_events
+        stack_alloc_events = td.thread_stack_alloc_events
+        peak_by_tid: dict = {}
+        alloc_by_tid: dict = {}
+        for _, tidx, s in stack_events:
+            if s > peak_by_tid.get(tidx, 0): peak_by_tid[tidx] = s
+        for _, tidx, s in stack_alloc_events:
+            alloc_by_tid[tidx] = s
+        total_alloc = sum(alloc_by_tid.values())
+        total_peak  = sum(peak_by_tid.values())
+        over_prov   = max(0, total_alloc - total_peak)
+        over_pct    = over_prov * 100.0 / max(total_alloc, 1)
+
+        # Worst headroom (smallest remaining fraction)
+        worst_tid = None; worst_headroom = 1.0
+        for tidx, peak in peak_by_tid.items():
+            alloc = alloc_by_tid.get(tidx, peak)
+            if alloc > 0:
+                headroom = (alloc - peak) / alloc
+                if headroom < worst_headroom:
+                    worst_headroom = headroom; worst_tid = tidx
+
+        cat_stack = _SysNode('Stacks')
+        cat_stack.add('Total allocated',  _fmt_bytes(total_alloc),
+                      f'{len(alloc_by_tid)} threads', _STATUS_INFO)
+        cat_stack.add('Peak used',        _fmt_bytes(total_peak),
+                      f'{total_peak * 100.0 / max(total_alloc, 1):.1f}% of allocated',
+                      _STATUS_OK)
+        if worst_tid is not None:
+            worst_name = td.thread_name_map.get(worst_tid, f'tid_{worst_tid}')
+            cat_stack.add('Worst headroom',
+                          f'{worst_headroom * 100.0:.1f}%',
+                          worst_name,
+                          self._status(worst_headroom, _TH_STACK_HEADROOM_WARN,
+                                       _TH_STACK_HEADROOM_WARN * 0.5, invert=True))
+        cat_stack.add('Over-provisioned', _fmt_bytes(over_prov),
+                      f'{over_pct:.1f}% unused', _STATUS_INFO)
+        guard_total = td.guard_band_total
+        if guard_total > 0:
+            cat_stack.add('Guard bands',  _fmt_bytes(guard_total),
+                          'HW guard ON' if td.hw_stack_protection else 'SW guard',
+                          _STATUS_OK if td.hw_stack_protection else _STATUS_INFO)
+        roots.append(cat_stack)
+
+        # ── Memory Slabs ──────────────────────────────────────────────────────
+        slab_used_ev = td.slab_used_events
+        slab_free_ev = td.slab_free_events
+        slab_max_ev  = td.slab_max_events
+
+        # Use _SLAB_BLK_SZ (64) for byte calculations — block_size is not
+        # accessible through the Zephyr v4.3.0 public API.
+        slab_peak    = max((v for _, _, v in slab_used_ev), default=0)
+        slab_free_last = slab_free_ev[-1][2] if slab_free_ev else 0
+        slab_cap     = slab_peak + slab_free_last
+        slab_pct     = slab_peak * 100.0 / max(slab_cap, 1)
+
+        cat_slab = _SysNode('Memory Slabs')
+        cat_slab.add('Peak used',   f'{slab_peak} blks ({_fmt_bytes(slab_peak * _SLAB_BLK_SZ)})',
+                     f'{slab_pct:.1f}% of capacity',
+                     self._status(slab_pct, _TH_SLAB_WARN, _TH_SLAB_CRIT))
+        cat_slab.add('Free (last)', f'{slab_free_last} blks ({_fmt_bytes(slab_free_last * _SLAB_BLK_SZ)})',
+                     '', _STATUS_INFO)
+        cat_slab.add('Capacity',    f'{slab_cap} blks ({_fmt_bytes(slab_cap * _SLAB_BLK_SZ)})',
+                     f'{_SLAB_BLK_SZ}B block size', _STATUS_INFO)
+        if td.slab_info_events:
+            # Show per-slab block count when Tier-2 data is available.
+            # perf_slab_info format: arg0 = slab_idx, arg1 = num_blocks (total).
+            seen: set = set()
+            for _ts, slab_idx, n_blks in td.slab_info_events:
+                if slab_idx in seen:
+                    continue
+                seen.add(slab_idx)
+                cat_slab.add(f'  Slab {slab_idx}',
+                             f'{n_blks} blks ({_fmt_bytes(n_blks * _SLAB_BLK_SZ)})',
+                             'capacity', _STATUS_INFO)
+        roots.append(cat_slab)
+
+        # ── MMU & Paging ──────────────────────────────────────────────────────
+        cat_mmu = _SysNode('MMU & Paging')
+        mmu_val = f'ON  |  {_fmt_bytes(td.mmu_page_size)} pages' if td.mmu_enabled else 'OFF  |  Flat physical memory'
+        cat_mmu.add('MMU', mmu_val, '', _STATUS_OK if td.mmu_enabled else _STATUS_INFO)
+        if td.hw_stack_protection:
+            cat_mmu.add('HW stack guard', 'ON', '', _STATUS_OK)
         if td.demand_paging_enabled:
             vas = td.vas_size or 0; pas = td.pas_size or 0
-            vas_info = '\u26a0 VAS > PAS (demand paging needed)' if vas > pas else 'VAS \u2264 PAS (OK)'
-            lines.append(f'  Demand Paging  :  ON  |  VAS: {_fmt_bytes(vas)}  |  PAS: {_fmt_bytes(pas)}  |  {vas_info}')
-            lines.append(f'                    Page faults: {td.total_page_faults}  |  '
-                         f'Free frames: {td.free_page_frames} / {td.total_page_frames}')
-            lines.append(NL)
-        if td.is_xip_build and (td.rom_total or 0) > 0:
-            lines.append(f'  Flash (XIP)    :  {_fmt_bytes(td.rom_binary_size)} used  |  '
-                         f'{_fmt_bytes(td.rom_free)} free  |  {_fmt_bytes(td.rom_total)} capacity')
-            lines.append(NL)
-        heap_alloc_peak = max((v for _, _, v in td.heap_alloc_events), default=0)
-        slab_used_peak  = max((v for _, _, v in td.slab_used_events), default=0)
-        slab_used_bytes = slab_used_peak * _SLAB_BLK_SZ
-        peak_stack      = self._compute_peak_stack_total(td)
-        guard_total     = td.guard_band_total
-        dynamic_used    = heap_alloc_peak + slab_used_bytes + peak_stack + guard_total
-        kernel_static   = max(0, phys_used - dynamic_used)
-        lines.append(f'  Kernel+Static  :  {_fmt_bytes(kernel_static)}')
-        lines.append(f'  Dynamic RAM    :  {_fmt_bytes(dynamic_used)}  (heap + slab + stacks + guard bands)')
-        lines.append(NL)
-        n_threads = len(td.thread_name_map)
-        if td.thread_name_map:
-            names = ',  '.join(td.thread_name_map.values())
-            lines.append(f'  Active Threads :  {n_threads}  \u2014  {names}')
+            vas_ok = vas <= pas
+            cat_mmu.add('Demand paging', 'ON', f'VAS {_fmt_bytes(vas)} / PAS {_fmt_bytes(pas)}',
+                        _STATUS_OK if vas_ok else _STATUS_WARN)
+            cat_mmu.add('Page faults',   str(td.total_page_faults),
+                        f'{td.free_page_frames}/{td.total_page_frames} frames free',
+                        _STATUS_OK if td.total_page_faults == 0 else _STATUS_WARN)
         else:
-            lines.append(f'  Active Threads :  {n_threads}')
-        lines.append(NL); lines.append(SEP)
-        self._sys_overview.setText('\n'.join(lines))
+            cat_mmu.add('Demand paging', 'OFF', '', _STATUS_INFO)
+        roots.append(cat_mmu)
+
+        # ── Flash / ROM ───────────────────────────────────────────────────────
+        binary_size = td.rom_binary_size or 0
+        rom_total   = td.rom_total or 0
+        rom_free    = td.rom_free or 0
+        if binary_size > 0 or rom_total > 0:
+            cat_rom = _SysNode('Flash / ROM')
+            if td.is_xip_build:
+                cat_rom.add('Build variant', 'XIP (code in Flash)', '', _STATUS_INFO)
+                if binary_size > 0:
+                    cat_rom.add('Binary image', _fmt_bytes(binary_size), '.text + .rodata', _STATUS_INFO)
+                if rom_total > 0:
+                    rom_pct = binary_size * 100.0 / max(rom_total, 1)
+                    cat_rom.add('Flash used',  _fmt_bytes(binary_size),
+                                f'{rom_pct:.1f}% of {_fmt_bytes(rom_total)}',
+                                self._status(rom_pct, 80.0, 95.0))
+                    cat_rom.add('Flash free',  _fmt_bytes(rom_free), '', _STATUS_INFO)
+            else:
+                # Non-XIP: code is loaded into RAM at boot; Flash is NOT used at runtime.
+                # binary_size = .text + .rodata size in RAM (not Flash consumption).
+                cat_rom.add('Build variant', 'Non-XIP (code in RAM)', '', _STATUS_INFO)
+                if binary_size > 0:
+                    cat_rom.add('Code in RAM',  _fmt_bytes(binary_size),
+                                '.text + .rodata (RAM footprint)', _STATUS_INFO)
+                # Flash capacity shown as reference only — not consumed at runtime.
+                if rom_total > 0:
+                    cat_rom.add('Flash capacity', _fmt_bytes(rom_total),
+                                'not used at runtime', _STATUS_INFO)
+            roots.append(cat_rom)
+
+        # ── Trace Quality ─────────────────────────────────────────────────────
+        cat_trace = _SysNode('Trace Quality')
+        cat_trace.add('Duration',     fmt_time(td.total_duration), '', _STATUS_INFO)
+        total_events = sum(len(v) for v in td.events.values() if isinstance(v, list))
+        event_rate   = total_events / max(td.total_duration, 1.0)
+        cat_trace.add('Total events', f'{total_events:,}', f'{event_rate:.0f}/s', _STATUS_INFO)
+        n_threads = len(td.thread_name_map)
+        thread_names = ', '.join(td.thread_name_map.values()) if td.thread_name_map else '—'
+        cat_trace.add('Active threads', str(n_threads), thread_names, _STATUS_INFO)
+        roots.append(cat_trace)
+
+        self._sys_model.load(roots)
+
+        # Auto-expand all category rows
+        for row in range(self._sys_model.rowCount()):
+            idx = self._sys_model.index(row, 0)
+            self._sys_tree.expand(idx)
+
+        # Headline strip
+        ram_s  = f'RAM {ram_pct:.0f}%'
+        heap_s = f'Heap {heap_efficiency:.0f}%'
+        slab_s = f'Slab {slab_pct:.0f}%'
+        leak_s = f'Leak {_fmt_bytes(net_leaked)}' if net_leaked > 0 else 'Leak ✅'
+        self._sys_headline.setText(
+            f'{ram_s}  ·  {heap_s}  ·  {slab_s}  ·  {leak_s}  ·  '
+            f'{n_threads} threads  ·  {fmt_time(td.total_duration)}')
 
     def _update_quadrant_stats(self, td, heap_alloc, heap_free, heap_hwm, slab_used, slab_free):
         n_threads = len(td.thread_name_map)

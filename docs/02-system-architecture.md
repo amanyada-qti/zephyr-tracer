@@ -70,16 +70,16 @@ at the lowest priority. It never preempts application threads.
 ```mermaid
 graph LR
     subgraph Probe["zTracer Probe (C background service)"]
-        TIMER["Periodic Timer\n(CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS = 2000ms)"]
+        TIMER["Periodic Timer\n(CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS = 1000ms)"]
         SCHED_HOOK["Scheduler Hook\n(thread_switched_in/out)"]
 
-        subgraph PERIODIC["Periodic Sampling (every 2s)"]
+        subgraph PERIODIC["Periodic Sampling (every 1s)"]
             CPU_LOAD["CPU Load\nperf_cpu_load"]
             THREAD_INFO["Thread Info\nperf_tid_map\nperf_thread_prio\nperf_thread_cpu\nperf_thread_util\nperf_thread_exec"]
             STACK["Stack HWM\nperf_thread_stack\nperf_stack_alloc"]
             HEAP["Heap Stats\nperf_heap_alloc\nperf_heap_free\nperf_heap_max"]
             SLAB["Slab Stats\nperf_slab_used\nperf_slab_free\nperf_slab_max"]
-            MEM["Memory Stats\nperf_phys_ram\nperf_rom_*\nperf_mmu_status\nperf_guard_band_size\nperf_vas_pas\nperf_page_*"]
+            MEM["Memory Stats\nperf_phys_ram\nperf_rom_*\nperf_mmu_status\nperf_guard_band\nperf_vas_pas\nperf_page_*"]
             CALLSTACK["Call-Stack Samples\nperf_cs_thread"]
         end
 
@@ -105,9 +105,9 @@ graph LR
 | **Context Switch** | Every scheduler preemption | `thread_switched_in`, `thread_switched_out` | CPU lane segments |
 | **ISR** | Every interrupt entry/exit | `isr_enter`, `isr_exit` | Interrupt activity |
 | **Thread Lifecycle** | Thread create/abort/suspend | `thread_sched_ready`, `thread_create`, `thread_abort` | State machine |
-| **Periodic Probe** | Every `PERIOD_MS` (default 2s) | `perf_cpu_load`, `perf_tid_map`, `perf_thread_*` | Load, utilization |
-| **Memory Probe** | Every `PERIOD_MS` | `perf_heap_*`, `perf_slab_*`, `perf_phys_ram`, `perf_rom_*` | Memory metrics |
-| **System Probe** | Every `PERIOD_MS` | `perf_mmu_status`, `perf_guard_band_size`, `perf_vas_pas`, `perf_page_*` | System config |
+| **Periodic Probe** | Every `PERIOD_MS` (default 1s) | `perf_cpu_load`, `perf_tid_map`, `perf_thread_*` | Load, utilization |
+| **Memory Probe** | Every `PERIOD_MS` | `perf_heap_*`, `perf_heap_pool`, `perf_slab_*`, `perf_slab_info`, `perf_phys_ram`, `perf_rom_*` | Memory metrics |
+| **System Probe** | Every `PERIOD_MS` | `perf_mmu_status`, `perf_guard_band`, `perf_vas_pas`, `perf_page_*` | System config |
 | **Heap Allocation** | Every `k_malloc` / `k_free` | `perf_heap_tid_alloc`, `perf_heap_tid_free` | Per-thread heap |
 | **Call Stack** | Every `PERIOD_MS` | `perf_cs_thread` | CPU flamegraph |
 
@@ -261,7 +261,7 @@ graph TB
 |--------|----------------|
 | `use_cases/load_trace.py` | `LoadTraceUseCase` — coordinates tokenizer + strategy selection |
 | `services/layout_manager.py` | `LayoutManager` — panel visibility, geometry, persistence |
-| `providers/trace_provider.py` | `TraceProvider` — post-process mode data source |
+| `providers/analyzer_provider.py` | `AnalyzerProvider` — post-process mode data source |
 | `providers/live_provider.py` | `LiveProvider` — live streaming mode data source |
 
 ### 2.5.3 Infrastructure Layer
@@ -290,7 +290,7 @@ exception: `heap_profiler.py` imports `SymbolResolverWorker`).
 | `screens/components/timeline_canvas.py` | CPU Timeline (multi-section, range selection) |
 | `screens/components/thread_state_canvas.py` | Thread State lanes (OpenGL, LOD) |
 | `screens/components/memory_dashboard.py` | 4-quadrant Memory Dashboard |
-| `screens/components/heap_profiler.py` | 3-tab Heap Profiler + flamegraph |
+| `screens/components/heap_profiler.py` | 4-tab Heap Profiler (Allocations, Flamegraph, Call-Chain Ledger, CPU Profiling) |
 | `screens/components/thread_legend.py` | Thread color legend |
 | `screens/components/details_panel.py` | Selection details panel |
 | `screens/components/events_grid.py` | Tabular event log |
@@ -447,7 +447,7 @@ sequenceDiagram
 | **Trace completeness** | Full trace at load time | Incremental batches |
 | **EventsGrid** | ✅ Available | ❌ Disabled (performance) |
 | **Range Selection** | ✅ Available | ❌ Disabled |
-| **Heap Profiler tabs** | All 3 tabs | Tab 1 only |
+| **Heap Profiler tabs** | All 4 tabs | Tab 1 only |
 | **Symbol resolution** | ✅ Full | ✅ Full |
 | **Viewport behavior** | Manual zoom/pan | Follow Live or Pause |
 
@@ -480,7 +480,7 @@ The clean architecture separation ensures:
 - **Testability:** Domain logic (parsing, analytics) is tested without any UI or I/O.
 - **Dual-mode support:** The same domain layer serves both post-process and live modes.
 - **Maintainability:** UI changes do not affect parsing logic and vice versa.
-- **85 unit tests** cover the domain and application layers with zero UI dependencies.
+- **137 unit tests** cover the domain and application layers with zero UI dependencies.
 
 ### 2.8.4 Why Golden-Angle Thread Colors?
 

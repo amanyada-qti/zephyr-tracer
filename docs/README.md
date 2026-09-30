@@ -6,44 +6,12 @@
 
 ## Document Index
 
-| # | Document | Description |
-|---|----------|-------------|
-| 1 | [Introduction](./01-introduction.md) | Why zTracer, features, use cases, competitive positioning |
-| 2 | [System Architecture](./02-system-architecture.md) | System architecture, data flow, component diagrams |
-| 3 | [Source Code Structure](./03-source-code-structure.md) | Directory tree, purpose, contents, ownership |
-| 4a | [CPU Dashboard](./04a-cpu-dashboard.md) | CPU timeline, thread lanes, load curves, range selection |
-| 4b | [Memory Dashboard](./04b-memory-dashboard.md) | Stack, heap, slab, dynamic RAM quadrants |
-| 4c | [Heap Profiler](./04c-heap-profiler.md) | Allocation table, flamegraph, CPU profiling |
-| 5 | [Developer Guide](./05-developer-guide.md) | Local setup, build, test, contribution workflow |
-
----
-
-## Quick Start
-
-```bash
-# 1. Build firmware
-cd zTracer
-west build -b qemu_cortex_a53/qemu_cortex_a53/smp -p always . -- -DQEMU_PTY=y
-west build -t run
-
-# 2. Capture trace (Terminal 2)
-rm -rf ctf/ && mkdir -p ctf/ && cp ../zephyr/subsys/tracing/ctf/tsdl/metadata  ctf/ && stty -F /dev/pts/XX raw -echo && cat /dev/pts/XX > ctf/channel0_0
-babeltrace2 ctf/ > trace.txt
-
-# 3. Launch visualizer
-python ztracer_visualizer/post_process/main.py trace.txt
-```
-
----
-
-## Platform Requirements
-
-| Component | Requirement |
-|-----------|-------------|
-| Host OS | Linux (Ubuntu 24.04+) |
-| Zephyr | v4.3.0+ |
-| Zephyr SDK | v0.17.4 |
-| Python | 3.10+ |
-| PySide6 | ≥ 6.5.0 |
-| babeltrace2 | Any recent version |
-| QEMU | qemu-system-aarch64 |
+| # | Document | Description | Probe Coverage |
+|---|----------|-------------|----------------|
+| 1 | [Introduction](./01-introduction.md) | Why zTracer, features, use cases, competitive positioning | — |
+| 2 | [System Architecture](./02-system-architecture.md) | System architecture, data flow, component diagrams | Event categories table |
+| 3 | [Source Code Structure](./03-source-code-structure.md) | Directory tree, purpose, contents, ownership | — |
+| 4a | [CPU Dashboard](./04a-cpu-dashboard.md) | CPU timeline, thread lanes, load curves, range selection | §2: Events, wall-clock fix, cycle scaling, CTF patch |
+| 4b | [Memory Dashboard](./04b-memory-dashboard.md) | Stack, heap, slab, dynamic RAM quadrants | §2: Events, probe snippets, poll vs push, design notes |
+| 4c | [Heap Profiler](./04c-heap-profiler.md) | Allocation table, flamegraph, Call-Chain Ledger, CPU profiling | §2: Linker wrap, shadow table, FP chain walk, CPU sampling |
+| 5 | [Developer Guide](./05-developer-guide.md) | Local setup, build, test, contribution workflow | — |

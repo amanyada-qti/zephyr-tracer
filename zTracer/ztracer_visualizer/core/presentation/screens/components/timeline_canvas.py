@@ -121,7 +121,7 @@ def _compute_range_summary(t0: float, t1: float,
     n_sw = sum(1 for ts, _tid, _cpu in td.get_events('thread_switched_in')
                if t0 <= ts <= t1)
     lines.append(f'Context switches : {n_sw}')
-    for cpu_id in range(NUM_CPUS):
+    for cpu_id in range(td.n_cpus):
         loads = [ld for ts, cid, ld in td.cpu_load_events
                  if cid == cpu_id and t0 <= ts <= t1]
         if loads:
@@ -676,6 +676,14 @@ class CpuCoresSection(_TimelineSection):
 class _CpuLoadYAxis(_SectionYAxis):
     """Left panel for CPU Load: header, legend, and 0%-100% scale."""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._n_cpus: int = NUM_CPUS   # updated by CpuLoadSection.load_trace
+
+    def set_n_cpus(self, n: int) -> None:
+        self._n_cpus = n
+        self.update()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(BG_PANEL))
@@ -692,7 +700,7 @@ class _CpuLoadYAxis(_SectionYAxis):
         p.drawText(4, fm_hdr.height() + 2, '> CPU Load')
 
         legend_top = fm_hdr.height() + 8
-        for i in range(NUM_CPUS):
+        for i in range(self._n_cpus):
             ly      = legend_top + i * (fm_lbl.height() + 3)
             sq_size = fm_lbl.height() - 2
             p.fillRect(QRectF(10, ly, sq_size, sq_size).toRect(),
@@ -723,7 +731,8 @@ class _CpuLoadItem(QGraphicsItem):
         self._pic  = QPicture()
         self._rect = QRectF(0, 0, 1, _LOAD_H_SU)
 
-    def set_data(self, cpu_load_events: list, dur: float) -> None:
+    def set_data(self, cpu_load_events: list, dur: float,
+                 n_cpus: int = NUM_CPUS) -> None:
         self._rect = QRectF(0, 0, dur * 1.02, _LOAD_H_SU)
         self._pic  = QPicture()
         p = QPainter(self._pic)
@@ -740,7 +749,7 @@ class _CpuLoadItem(QGraphicsItem):
             y_grid = _ly(pct)
             p.drawLine(QPointF(0, y_grid), QPointF(dur * 1.02, y_grid))
 
-        for cpu_id in range(NUM_CPUS):
+        for cpu_id in range(n_cpus):
             pts = [(ts, ld) for ts, cid, ld in cpu_load_events if cid == cpu_id]
             if not pts:
                 continue
@@ -778,14 +787,18 @@ class CpuLoadSection(_TimelineSection):
     def __init__(self, vm: TimelineViewModel, parent=None):
         scene = QGraphicsScene()
         scene.setBackgroundBrush(QBrush(QColor(BG_HEADER)))
-        yaxis = _CpuLoadYAxis()
-        super().__init__(vm, scene, yaxis, vertical_scroll=False, parent=parent)
+        self._yaxis_load = _CpuLoadYAxis()
+        super().__init__(vm, scene, self._yaxis_load, vertical_scroll=False, parent=parent)
         self._load_item = _CpuLoadItem()
         scene.addItem(self._load_item)
         self.setFixedHeight(int(_LOAD_H_SU * _Y_SCALE) + 4)
 
     def load_trace(self, td: TraceData) -> None:
-        self._load_item.set_data(td.cpu_load_events, td.total_duration)
+        # Derive actual CPU count from the trace (same floor logic as CpuCoresSection)
+        n_cpus = max(NUM_CPUS, max(
+            (cid + 1 for _, cid, _ in td.cpu_load_events), default=NUM_CPUS))
+        self._yaxis_load.set_n_cpus(n_cpus)
+        self._load_item.set_data(td.cpu_load_events, td.total_duration, n_cpus)
         if self._view is not None and self._view.scene() is not None:
             self._view.scene().setSceneRect(QRectF(0, 0, td.total_duration * 1.02, _LOAD_H_SU))
         super().load_trace(td)

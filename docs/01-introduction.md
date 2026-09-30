@@ -7,9 +7,8 @@
 ## Table of Contents
 
 1. [Why zTracer for Zephyr RTOS?](#1-why-ztracer-for-zephyr-rtos)
-2. [Competitive Positioning](#2-competitive-positioning)
-3. [zTracer Features](#3-ztracer-features)
-4. [What zTracer Offers — Use Cases](#4-what-ztracer-offers--use-cases)
+2. [zTracer Features](#3-ztracer-features)
+3. [What zTracer Offers — Use Cases](#4-what-ztracer-offers--use-cases)
 
 ---
 
@@ -77,7 +76,7 @@ kernel internals**:
 | **Physical RAM tracking** | Used and free physical RAM | `perf_phys_ram` events |
 | **ROM/Flash usage** | Binary size and total flash capacity | `perf_rom_*` events |
 | **MMU status** | MMU enabled/disabled, page size | `perf_mmu_status` events |
-| **Hardware stack protection** | Guard band size and count | `perf_guard_band_size` events |
+| **Hardware stack protection** | Guard band size and count | `perf_guard_band` events |
 | **Virtual/Physical address space** | VAS and PAS sizes | `perf_vas_pas` events |
 | **Demand paging** | Page fault count and free page frames | `perf_page_faults/frames` events |
 | **ISR tracking** | Interrupt service routine enter/exit events | `isr_enter/exit` events |
@@ -101,6 +100,7 @@ kernel internals**:
 | **Heap Allocation Table** | Heap Profiler | Individual allocations with thread, size, call stack, leak flag |
 | **Allocation Flamegraph** | Heap Profiler | Call-path tree weighted by bytes allocated |
 | **Leak Report** | Heap Profiler | Ranked summary of unfreed allocations |
+| **Call-Chain Ledger** | Heap Profiler | Per-thread call-chain memory accounting with cross-chain free attribution |
 | **Hot Functions Table** | Heap Profiler | CPU time per function (inclusive and exclusive modes) |
 | **CPU Flamegraph** | Heap Profiler | Call-stack tree weighted by CPU sample count |
 | **Live Streaming Mode** | All | Real-time dashboard updated as trace data arrives |
@@ -114,9 +114,6 @@ kernel internals**:
 The following use cases describe how zTracer's dashboards help engineers diagnose real
 embedded system problems. Each use case references the dashboard section where the analysis
 is performed.
-
-> **Note:** Screenshots from the dashboards can be attached alongside each use case to
-> illustrate the visual indicators described below.
 
 ---
 

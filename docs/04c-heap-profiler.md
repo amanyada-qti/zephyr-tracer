@@ -7,27 +7,30 @@
 ## Table of Contents
 
 1. [Overview](#1-overview)
-2. [Component Hierarchy](#2-component-hierarchy)
-3. [Symbol Resolution Engine](#3-symbol-resolution-engine)
-4. [Tab 1 — Heap Allocations](#4-tab-1--heap-allocations)
-5. [Tab 2 — Allocation Flamegraph](#5-tab-2--allocation-flamegraph)
-6. [Tab 3 — Thread Profiling and CPU Flamegraph](#6-tab-3--thread-profiling-and-cpu-flamegraph)
-7. [ExecutionProfiler — Domain Analytics](#7-executionprofiler--domain-analytics)
-8. [Configuration Reference](#8-configuration-reference)
-9. [Diagnostic Workflows](#9-diagnostic-workflows)
-10. [Troubleshooting](#10-troubleshooting)
+2. [Probe-Side Data Collection](#2-probe-side-data-collection)
+3. [Component Hierarchy](#3-component-hierarchy)
+4. [Symbol Resolution Engine](#4-symbol-resolution-engine)
+5. [Tab 1 — Heap Allocations](#5-tab-1--heap-allocations)
+6. [Tab 2 — Allocation Flamegraph](#6-tab-2--allocation-flamegraph)
+7. [Tab 3 — Call-Chain Ledger](#7-tab-3--call-chain-ledger)
+8. [Tab 4 — Thread Profiling and CPU Flamegraph](#8-tab-4--thread-profiling-and-cpu-flamegraph)
+9. [ExecutionProfiler — Domain Analytics](#9-executionprofiler--domain-analytics)
+10. [Configuration Reference](#10-configuration-reference)
+11. [Diagnostic Workflows](#11-diagnostic-workflows)
+12. [Troubleshooting](#12-troubleshooting)
 
 ---
 
 ## 1. Overview
 
-The Heap Profiler is a three-tab advanced debugging window that provides:
+The Heap Profiler is a four-tab advanced debugging window that provides:
 
 - **Tab 1 — Heap Allocations:** Individual allocation records with call stacks and leak detection.
 - **Tab 2 — Allocation Flamegraph:** Call-path tree weighted by bytes allocated.
-- **Tab 3 — Thread Profiling / CPU Flamegraph:** Hot functions and CPU execution flamegraph.
+- **Tab 3 — Call-Chain Ledger:** Per-thread call-chain memory accounting with cross-chain free attribution.
+- **Tab 4 — Thread Profiling / CPU Flamegraph:** Hot functions and CPU execution flamegraph.
 
-**Source file:** `core/presentation/screens/components/heap_profiler.py` (1874 lines)
+**Source file:** `core/presentation/screens/components/heap_profiler.py`
 
 **Key improvement over legacy:** Asynchronous symbol resolution via `SymbolResolverWorker`
 on a background `QThread`. The legacy implementation blocked the UI for every `addr2line`
@@ -35,7 +38,113 @@ call.
 
 ---
 
-## 2. Component Hierarchy
+## 2. Probe-Side Data Collection
+
+All Heap Profiler data requires `CONFIG_FRAME_POINTER=y`. The probe intercepts heap
+allocations at link time using the GCC/LD `--wrap` mechanism and samples thread call
+stacks periodically.
+
+### 2.1 Events
+
+| Event | arg0 | arg1 | Mode | Description |
+|---|---|---|---|---|
+| `perf_heap_tid_alloc` | tid lo32 | size bytes | **Push** | Per-thread allocation |
+| `perf_heap_tid_free` | tid lo32 | size bytes | **Push** | Per-thread free |
+| `perf_heap_alloc_seq` | seq (24-bit) | ptr lo32 | **Push** | Links seq → pointer |
+| `perf_heap_alloc_sz` | seq (24-bit) | size bytes | **Push** | Links seq → size (SMP-safe) |
+| `perf_heap_alloc_tid` | seq (24-bit) | tid lo32 | **Push** | Links seq → tid (SMP-safe) |
+| `perf_heap_cs` | `(seq\|depth<<24)` | PC lo32 | **Push** | ARM64 FP chain frame at alloc site |
+| `perf_heap_free_ev` | `(seq\|flags<<24)` | free-site PC | **Push** | Free-site attribution (Call-Chain Ledger) |
+| `perf_heap_shadow_o` | overflow count | shadow size | Poll | Shadow table overflow diagnostic |
+| `perf_cs_thread` | `(tidx\|depth<<16)` | PC lo32 | Poll | Periodic thread call stack sample |
+
+### 2.2 Linker Wrap Mechanism
+
+The probe intercepts `k_malloc`, `k_free`, and `k_realloc` at link time — zero application
+code changes required:
+
+```cmake
+# CMakeLists.txt
+target_link_options(app PRIVATE
+    -Wl,--wrap=k_malloc -Wl,--wrap=k_free -Wl,--wrap=k_realloc)
+```
+
+```c
+void *__wrap_k_malloc(size_t size) {
+        void *ptr = __real_k_malloc(size);          /* real allocator */
+        uint32_t seq = atomic_inc(&_zt_alloc_seq) & 0x00FFFFFFU;
+        _zt_shadow_store((uint32_t)(uintptr_t)ptr, size, seq);
+        sys_trace_named_event("perf_heap_alloc_seq", seq, (uint32_t)(uintptr_t)ptr);
+        sys_trace_named_event("perf_heap_alloc_sz",  seq, (uint32_t)size);
+        sys_trace_named_event("perf_heap_alloc_tid", seq,
+                              (uint32_t)(uintptr_t)k_current_get());
+        _zt_emit_callstack(seq);
+        return ptr;
+}
+```
+
+`k_calloc` calls `k_malloc` internally → `__wrap_k_malloc` fires automatically.
+`k_realloc(NULL, size)` → `k_malloc` path. `k_realloc(ptr, 0)` → `k_free` path.
+
+### 2.3 Shadow Table
+
+`k_free(ptr)` carries no size. The shadow table maps `ptr_lo32 → {size, seq}` so the
+free event can carry both:
+
+- **128 slots × 12 bytes = 1536 bytes** RAM overhead.
+- On overflow: `perf_heap_shadow_o` diagnostic event is emitted once per overflow run.
+- `seq` binding eliminates the SMP positional-zip race: size and tid are bound to `seq`
+  in the probe's own arg fields, not inferred from timestamp proximity.
+
+### 2.4 ARM64 FP Chain Walk
+
+```c
+static __noinline void _zt_emit_callstack(uint32_t seq)
+{
+        uint64_t *fp = (uint64_t *)__builtin_frame_address(0);
+        if (fp != NULL) { fp = (uint64_t *)fp[0]; }   /* skip own frame */
+        for (uint32_t d = 0; d < ZT_CALLSTACK_DEPTH && fp; d++) {
+                if ((uintptr_t)fp < 0x40000000U || (uintptr_t)fp > 0x60000000U) break;
+                uint64_t lr = fp[1];
+                if (lr == 0U || (lr & 3U) != 0U) break;   /* ARM64: 4-byte aligned */
+                sys_trace_named_event("perf_heap_cs",
+                        (seq & 0xFFFFFF) | (d << 24), (uint32_t)lr);
+                fp = (uint64_t *)fp[0];
+        }
+}
+```
+
+`__noinline` is load-bearing — it guarantees the function owns a frame so
+`__builtin_frame_address(0)` is meaningful. Without it, the compiler may inline the
+function and the frame address becomes the caller's frame.
+
+### 2.5 Thread CPU Sampling
+
+The monitor loop samples every active thread's call stack at each interval by walking
+`thread->callee_saved.x29` (FP saved at context switch):
+
+```c
+uint64_t *fp = (uint64_t *)(uintptr_t)t->callee_saved.x29;
+for (uint32_t d = 1; d < ZT_CALLSTACK_DEPTH && fp; d++) {
+        ...
+        sys_trace_named_event("perf_cs_thread",
+                (thread_idx & 0xFFFFU) | (d << 16), (uint32_t)lr);
+}
+```
+
+Frame 0 uses `t->callee_saved.lr` (LR saved at context switch = preemption point).
+
+### 2.6 Required Kconfig
+
+| Option | Purpose |
+|---|---|
+| `CONFIG_FRAME_POINTER=y` | Enables FP chain walk (auto-selected by Kconfig) |
+| `CONFIG_HEAP_MEM_POOL_SIZE > 0` | Required for heap events |
+| `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` | Enables the probe |
+
+---
+
+## 3. Component Hierarchy
 
 ```
 HeapProfilerWindow (QWidget)           [heap_profiler.py]
@@ -55,7 +164,10 @@ HeapProfilerWindow (QWidget)           [heap_profiler.py]
 │   │   └── Call-Path Table
 │   │       ├── _CallPathTableModel (QAbstractTableModel)
 │   │       └── QTableView
-│   └── Tab 3: Thread Profiling
+│   ├── Tab 3: Call-Chain Ledger
+│   │   ├── QTreeWidget (ledger tree per thread)
+│   │   └── Detail panel (cross-chain free list)
+│   └── Tab 4: Thread Profiling
 │       ├── Hot Functions Table
 │       │   ├── QAbstractTableModel (inline)
 │       │   └── QTableView
@@ -72,7 +184,8 @@ Background Workers:
 
 | File | Layer | Responsibility |
 |------|-------|----------------|
-| `presentation/screens/components/heap_profiler.py` | Presentation | All 3 tabs, flamegraph, table models |
+| `presentation/screens/components/heap_profiler.py` | Presentation | All 4 tabs, flamegraph, table models, ledger |
+| `domain/analytics/call_chain_ledger.py` | Domain | `CallChainLedger`, `LedgerNode`, `build_ledger_from_trace()` |
 | `infrastructure/workers/symbol_resolver_worker.py` | Infrastructure | Async batch symbol resolution |
 | `infrastructure/symbol_resolver/pyelf_adapter.py` | Infrastructure | ELF file parsing adapter |
 | `domain/models/trace.py` | Domain | `alloc_callstacks`, `thread_callstack_events` |
@@ -80,7 +193,7 @@ Background Workers:
 
 ---
 
-## 3. Symbol Resolution Engine
+## 4. Symbol Resolution Engine
 
 ### 3.1 `_ElfResolver` (Synchronous Cache)
 
@@ -89,24 +202,32 @@ class _ElfResolver:
     def __init__(self, elf_path: str = ''):
         self._elf   = elf_path
         self._cache: Dict[int, str] = {}
+        self.last_error: str = ''
+        self.resolved_count: int = 0
+        self.total_count: int = 0
 ```
+
+**Validation (`validate() -> str`):** Called when the ELF path changes and before
+launching the symbol worker. Checks (in order):
+1. File exists.
+2. File starts with ELF magic bytes (`\x7fELF`).
+3. `addr2line` is on PATH.
+
+Returns `''` if valid, or a human-readable error string shown in the UI.
 
 **Resolution algorithm (`resolve(pc: int) -> str`):**
 1. Check `self._cache[pc]` — return immediately if cached.
 2. If no ELF path or file not found — return `f'0x{pc:08x}'`.
-3. Execute: `addr2line -e <elf> -f -C -i 0x<pc>`
-   - `-f`: Print function names.
-   - `-C`: Demangle C++ names.
+3. Execute: `addr2line -e <elf> -f -C -i 0x<pc>` with `stderr=subprocess.PIPE`.
    - `-i`: Expand inline functions (critical for accurate attribution).
 4. Parse output: pairs of `(function_name, file:line)`.
-5. **Inline expansion logic:** With `-i`, `addr2line` returns all inlined frames.
-   - Use the **outermost** function (last pair) as the primary name.
-   - If multiple frames: append `[via <innermost_func>]` to show the inline chain.
-6. Cache and return the result.
+5. Use the **outermost** function (last pair) as the primary name.
+6. Distinguishes `FileNotFoundError` (addr2line missing), `TimeoutExpired` (5 s limit),
+   and `CalledProcessError` (wrong ELF arch) — each sets `last_error` with a specific message.
+7. Cache and return the result.
 
-**Why `-i` matters:** Without `-i`, `addr2line` reports the innermost inlined function
-(e.g., `k_current_get`) instead of the real outer function (e.g., `z_thread_entry`).
-This is mandatory for correct attribution.
+**Resolution summary:** `resolution_summary()` returns `"N/M PCs resolved (P%)  ⚠ <error>"`
+shown in the progress label after resolution completes.
 
 ### 3.2 Asynchronous Batch Resolution
 
@@ -142,7 +263,7 @@ resolver call during table rendering or scrolling.
 
 ---
 
-## 4. Tab 1 — Heap Allocations
+## 5. Tab 1 — Heap Allocations
 
 ### 4.1 Allocation Record Model
 
@@ -231,7 +352,7 @@ Top leaked call paths (by bytes):
 
 ---
 
-## 5. Tab 2 — Allocation Flamegraph
+## 6. Tab 2 — Allocation Flamegraph
 
 ### 5.1 Flamegraph Node Model
 <img width="1893" height="468" alt="image" src="https://github.com/user-attachments/assets/dba88e65-92af-4c83-83b3-b60a2ffaba55" />
@@ -381,7 +502,30 @@ does not represent an active configuration check.
 
 ---
 
-## 6. Tab 3 — Thread Profiling and CPU Flamegraph
+## 7. Tab 3 — Call-Chain Ledger
+
+**Purpose:** Shows per-thread call-chain memory accounting. For each allocating function,
+it tracks how many bytes were allocated, freed by the same function, and freed by a
+different function (cross-chain free). This identifies ownership transfer patterns and
+pinpoints the exact call path responsible for leaks.
+
+**Domain module:** `core/domain/analytics/call_chain_ledger.py`
+
+| Symbol | Description |
+|--------|-------------|
+| `LedgerNode` | One call-chain node: `alloc_bytes`, `freed_bytes`, `released_bytes`, `cross_frees` |
+| `CallChainLedger` | Aggregates `AllocRecord` objects into a tree of `LedgerNode` per thread |
+| `build_ledger_from_trace(trace_data)` | Top-level entry point; returns the ledger root per thread |
+
+**Key indicator:** If `node.released_bytes > node.alloc_bytes`, the function freed blocks
+it did not allocate — a cross-chain free. The detail panel lists each such block with the
+original allocating function.
+
+**Test coverage:** 27 tests in `test_call_chain_ledger.py`.
+
+---
+
+## 8. Tab 4 — Thread Profiling and CPU Flamegraph
 
 ### 6.1 Hot Functions
 <img width="735" height="824" alt="image" src="https://github.com/user-attachments/assets/e21af29e-8521-471d-85ff-54346c03c47d" />
@@ -463,7 +607,7 @@ PC      : 0x<pc>
 
 ---
 
-## 7. ExecutionProfiler — Domain Analytics
+## 9. ExecutionProfiler — Domain Analytics
 
 **Source file:** `core/domain/analytics/execution_profiler.py`
 
@@ -524,7 +668,7 @@ without importing `ExecutionProfiler` directly. The lazy import avoids circular 
 
 ---
 
-## 8. Configuration Reference
+## 10. Configuration Reference
 
 ### 8.1 Flamegraph Constants
 
@@ -542,8 +686,9 @@ without importing `ExecutionProfiler` directly. The lazy import avoids circular 
 |---------|----------------|--------------|
 | Heap Allocations (Tab 1) | `_alloc_callstacks` | Heap allocation hooks enabled |
 | Allocation Flamegraph (Tab 2) | `_alloc_callstacks` | Heap allocation hooks enabled |
-| Hot Functions (Tab 3) | `perf_cs_thread` | `CONFIG_ZTRACER_PROBE=y` |
-| CPU Flamegraph (Tab 3) | `perf_cs_thread` | `CONFIG_ZTRACER_PROBE=y` |
+| Call-Chain Ledger (Tab 3) | `_alloc_callstacks` | Heap allocation hooks enabled (`CONFIG_FRAME_POINTER=y`) |
+| Hot Functions (Tab 4) | `perf_cs_thread` | `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` |
+| CPU Flamegraph (Tab 4) | `perf_cs_thread` | `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` |
 
 ### 8.3 Symbol Resolution Requirements
 
@@ -556,7 +701,7 @@ without importing `ExecutionProfiler` directly. The lazy import avoids circular 
 
 ---
 
-## 9. Diagnostic Workflows
+## 11. Diagnostic Workflows
 
 ### 9.1 Finding Allocation Hotspots
 
@@ -591,7 +736,7 @@ without importing `ExecutionProfiler` directly. The lazy import avoids circular 
 
 ---
 
-## 10. Troubleshooting
+## 12. Troubleshooting
 
 ### 10.1 Flamegraph Shows "No allocation data"
 
@@ -625,8 +770,8 @@ firmware build that generated the trace.
 
 **Cause:** The trace does not contain `perf_cs_thread` events.
 
-**Fix:** Ensure `CONFIG_ZTRACER_PROBE=y` in `prj.conf`. The call-stack sampling is
-performed by the probe's periodic sampling loop.
+**Fix:** Ensure `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` in `prj.conf`. The call-stack
+sampling is performed by the probe's periodic sampling loop.
 
 ### 10.4 CPU Flamegraph Shows Wrong Function Names
 

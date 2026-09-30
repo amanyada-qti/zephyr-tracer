@@ -157,24 +157,12 @@ class DetailsPanel(QWidget):
         mig_at = td.thread_migration_count_at_ts(tidx, ts)
         items.append(_lbl(f'Migrations : {mig_at}'))
 
-        stack_alloc = td.thread_stack_alloc_at_ts(tidx, ts) if hasattr(td, 'thread_stack_alloc_at_ts') else td.thread_latest_stack_alloc(tidx)
-        if stack_alloc is not None:
-            items.append(_lbl(f'Stack alloc: {fmt_bytes(stack_alloc)}'))
-
-        stack_hwm = td.thread_stack_at_ts(tidx, ts)
-        if stack_hwm is not None:
-            items.append(_lbl(f'Stack HWM  : {fmt_bytes(stack_hwm)}'))
-
-        heap_at = td.heap_alloc_at_ts(ts)
-        if heap_at is not None:
-            items.append(_lbl(f'Heap alloc : {fmt_bytes(heap_at)}'))
-
         items.append(_sep_line())
 
         # ── System Wide ───────────────────────────────────────────────────────
         items.append(_lbl('System Wide', color=GOLD, bold=True))
 
-        for cpu_id in range(2):
+        for cpu_id in range(td.n_cpus):
             load = td.cpu_avg_load(cpu_id)
             if load is not None:
                 items.append(_lbl(f'CPU{cpu_id} load  : {load:.1f}%'))

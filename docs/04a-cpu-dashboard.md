@@ -7,19 +7,20 @@
 ## Table of Contents
 
 1. [Overview](#1-overview)
-2. [Component Hierarchy](#2-component-hierarchy)
-3. [CPU Core Lanes](#3-cpu-core-lanes)
-4. [CPU Load Section](#4-cpu-load-section)
-5. [CPU Frequency Section](#5-cpu-frequency-section)
-6. [Range Selection](#6-range-selection)
-7. [Thread State Timeline](#7-thread-state-timeline)
-8. [Side Panels](#8-side-panels)
-9. [Event Table](#9-event-table)
-10. [Viewport Synchronization](#10-viewport-synchronization)
-11. [Performance Optimizations](#11-performance-optimizations)
-12. [Configuration Reference](#12-configuration-reference)
-13. [Diagnostic Workflows](#13-diagnostic-workflows)
-14. [Troubleshooting](#14-troubleshooting)
+2. [Probe-Side Data Collection](#2-probe-side-data-collection)
+3. [Component Hierarchy](#3-component-hierarchy)
+4. [CPU Core Lanes](#4-cpu-core-lanes)
+5. [CPU Load Section](#5-cpu-load-section)
+6. [CPU Frequency Section](#6-cpu-frequency-section)
+7. [Range Selection](#7-range-selection)
+8. [Thread State Timeline](#8-thread-state-timeline)
+9. [Side Panels](#9-side-panels)
+10. [Event Table](#10-event-table)
+11. [Viewport Synchronization](#11-viewport-synchronization)
+12. [Performance Optimizations](#12-performance-optimizations)
+13. [Configuration Reference](#13-configuration-reference)
+14. [Diagnostic Workflows](#14-diagnostic-workflows)
+15. [Troubleshooting](#15-troubleshooting)
 
 ---
 
@@ -34,13 +35,94 @@ It renders a multi-section, horizontally-synchronized timeline that shows:
 - **Range Selection** — two-click selection with a statistical summary panel.
 - **Thread State Timeline** — per-thread RUNNING / READY / BLOCKED state lanes.
 
-> *[Screenshot: Full CPU Dashboard showing CPU Core Lanes, Load Curves, and Thread State Timeline]*
-
-**Source file:** `core/presentation/screens/components/timeline_canvas.py` (1276 lines)
+**Source file:** `core/presentation/screens/components/timeline_canvas.py`
 
 ---
 
-## 2. Component Hierarchy
+## 2. Probe-Side Data Collection
+
+All CPU Dashboard data is emitted by `ztracer_probe_mod.c` every
+`CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` (default 1000 ms), except
+context-switch events which are pushed by the Zephyr kernel on every preemption.
+
+### 2.1 Events
+
+| Event | arg0 | arg1 | Mode | Zephyr API |
+|---|---|---|---|---|
+| `perf_cpu_load` | cpu_id | load% | Poll | `cpu_load_metric_get()` |
+| `perf_cpu_exec` | cpu_id | KCycles | Poll | `k_thread_runtime_stats_cpu_get()` |
+| `perf_cpu_total` | cpu_id | KCycles | Poll | same |
+| `perf_cpu_inst` | cpu_id | inst_count | Poll | estimated (QEMU) / `PMICNTR_EL0` (silicon) |
+| `perf_sys_util` | util% | 0 | Poll | `k_thread_runtime_stats_all_get()` |
+| `perf_thread_util` | thread_idx | util% | Poll | `k_thread_runtime_stats_get()` |
+| `perf_thread_cpu` | cpu_id | thread_idx | Poll | `thread->base.cpu` |
+| `perf_migration` | new_cpu_id | thread_idx | Poll | CPU change detection |
+| `perf_tid_map` | thread_idx | tid lo32 | Poll | `k_thread_foreach()` |
+| `perf_tname0..3` | thread_idx | 4-byte chunk | Poll | `k_thread_name_get()` |
+| `thread_switched_in/out` | cpu_id | thread_id | **Push** | Zephyr CTF hook |
+
+### 2.2 Wall-Clock Denominator Fix
+
+`k_thread_runtime_stats_all_get().total_cycles` is **not** wall-clock time — it sums
+non-idle thread cycles only (~470K/s at idle). Using it as the utilization denominator
+produces `127M / 470K = 27,000%`, clamped to 100% for every thread regardless of actual
+load. The probe uses `k_cycle_get_64()` (reads `CNTPCT_EL0`, fixed ~62.5 MHz on
+Cortex-A53) as the true elapsed-time denominator:
+
+```c
+uint64_t wall_now   = k_cycle_get_64();
+uint64_t delta_wall = wall_now - zt_wall_prev;
+
+/* Per-thread utilization — correct at any load level */
+uint32_t util = (uint32_t)((de * 100ULL) / delta_wall);
+emit("perf_thread_util", i, MIN(util, 100U));
+
+/* System-wide utilization across all CPUs */
+uint32_t sys_util = (uint32_t)(
+    (delta_total * 100ULL) / (delta_wall * CONFIG_MP_MAX_NUM_CPUS));
+emit("perf_sys_util", MIN(sys_util, 100U), 0U);
+```
+
+### 2.3 Cycle Scaling
+
+Raw cycle counts are divided by `ZT_CYCLES_SCALE = 1000` before emission (KCycles).
+A uint32 at 4 GHz wraps in ~1 s; KCycles extends the wrap-free window to ~19 hours.
+The visualizer recovers the trace-window delta as `(last − first) × 1000`.
+
+### 2.4 Thread-Name Chunking
+
+The CTF `named_event` name field is 20 bytes. Emitting a 16-char thread name as a single
+event would overflow it. Names are split into up to four 4-byte packed uint32 chunks and
+reassembled host-side:
+
+```c
+emit("perf_tname0", idx, packed_bytes_0_3);   /* bytes  0..3  */
+emit("perf_tname1", idx, packed_bytes_4_7);   /* bytes  4..7  */
+emit("perf_tname2", idx, packed_bytes_8_11);  /* bytes  8..11 */
+emit("perf_tname3", idx, packed_bytes_12_15); /* bytes 12..15 */
+```
+
+### 2.5 CTF Patch Dependency
+
+The standard Zephyr CTF subsystem does not include `cpu_id` or `prio` in
+`thread_switched_in/out`. Without the patch, the visualizer falls back to Strategy 3
+(polling-based, lower temporal resolution). The patch adds these fields and the
+`named_event_ext` type used by the probe.
+
+### 2.6 Required Kconfig
+
+| Option | Purpose |
+|---|---|
+| `CONFIG_CPU_LOAD_METRIC=y` | Enables `cpu_load_metric_get()` |
+| `CONFIG_THREAD_RUNTIME_STATS=y` | Enables per-thread cycle counters |
+| `CONFIG_SCHED_THREAD_USAGE=y` | Required by `k_thread_runtime_stats_get()` |
+| `CONFIG_THREAD_NAME=y` | Enables `k_thread_name_get()` |
+| `CONFIG_THREAD_MONITOR=y` | Enables `k_thread_foreach()` |
+| `CONFIG_MP_MAX_NUM_CPUS` | Number of cores (must match `NUM_CPUS` in visualizer) |
+
+---
+
+## 3. Component Hierarchy
 
 ```
 MainWindow
@@ -75,11 +157,11 @@ Y coordinates exist.
 
 ---
 
-## 3. CPU Core Lanes
+## 4. CPU Core Lanes
 <img width="1621" height="195" alt="image" src="https://github.com/user-attachments/assets/ebbdb076-8c57-4166-a0cd-8090baf48cf7" />
 
 
-### 3.1 Data Model
+### 4.1 Data Model
 
 Every thread execution block is a `Segment` object:
 
@@ -103,7 +185,7 @@ class Segment:
 | `color` | `str` | Pre-computed hex color string |
 | `is_cpu_row` | `bool` | `True` for CPU lane segments |
 
-### 3.2 Layout Constants
+### 4.2 Layout Constants
 
 ```python
 # timeline_canvas.py
@@ -113,14 +195,14 @@ _CPU_ROW_H      = 0.52     # scene-units per CPU lane
 _CPU_LANE_PAD   = 0.08     # scene-units of vertical padding between lanes
 ```
 
-With `NUM_CPUS = 3`, the total CPU Cores section height is:
+With `NUM_CPUS = 2`, the total CPU Cores section height is:
 ```
-height = NUM_CPUS × (_CPU_ROW_H + _CPU_LANE_PAD) × _Y_SCALE
-       = 3 × (0.52 + 0.08) × 55.0
-       = 99 px
+height = NUM_CPUS x (_CPU_ROW_H + _CPU_LANE_PAD) x _Y_SCALE
+       = 2 x (0.52 + 0.08) x 55.0
+       = 66 px
 ```
 
-### 3.3 Thread Color Assignment
+### 4.3 Thread Color Assignment
 
 ```python
 # core/domain/models/trace.py
@@ -138,7 +220,7 @@ def thread_color(thread_idx: int) -> str:
 **Canonical rule:** `thread_color()` is defined in `trace.py` and imported everywhere.
 Never redefine it in another file.
 
-### 3.4 Segment-Building Strategies
+### 4.4 Segment-Building Strategies
 
 `build_trace_data()` in `strategies.py` selects the best available strategy:
 
@@ -156,7 +238,7 @@ Never redefine it in another file.
 CPUs 0 and 1) are automatically assigned new indices above the probe-assigned range. Their
 names are resolved from the `name` field in `thread_switched_in/out` events.
 
-### 3.5 Rendering Pipeline
+### 4.5 Rendering Pipeline
 
 ```
 TraceData.segments (sorted by start_time)
@@ -170,15 +252,15 @@ TraceData.segments (sorted by start_time)
 
 **Pixel culling:** Segments narrower than `0.5` logical pixels are skipped entirely.
 
-### 3.6 SMP Configuration
+### 4.6 SMP Configuration
 
 The number of CPU cores is controlled by two constants that must be kept in sync:
 
 | File | Constant | Current Value |
 |------|----------|---------------|
-| `core/presentation/themes/dark_theme.py` | `NUM_CPUS` | `3` |
-| `core/domain/parsers/strategies.py` | `NUM_CPUS` | `3` |
-| `zTracer/prj.conf` | `CONFIG_MP_MAX_NUM_CPUS` | `3` |
+| `core/presentation/themes/dark_theme.py` | `NUM_CPUS` | `2` |
+| `core/domain/parsers/strategies.py` | `NUM_CPUS` | `2` |
+| `zTracer/prj.conf` | `CONFIG_MP_MAX_NUM_CPUS` | `2` |
 
 **CPU lane colors** (from `CPU_COLORS` in `dark_theme.py`):
 
@@ -191,11 +273,11 @@ The number of CPU cores is controlled by two constants that must be kept in sync
 
 ---
 
-## 4. CPU Load Section
+## 5. CPU Load Section
 <img width="1624" height="191" alt="image" src="https://github.com/user-attachments/assets/05c023bf-03be-4269-845d-ba3bb8e92f97" />
 
 
-### 4.1 Data Source
+### 5.1 Data Source
 
 ```python
 # core/domain/models/trace.py
@@ -209,7 +291,7 @@ The probe emits `perf_cpu_load` events every `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS
 2000 ms). Each event carries the CPU utilization percentage for one core since the last
 sample.
 
-### 4.2 Per-Core Average Load
+### 5.2 Per-Core Average Load
 
 ```python
 # core/domain/models/trace.py
@@ -218,7 +300,7 @@ def cpu_avg_load(self, cpu_id: int) -> Optional[float]:
     return sum(loads) / len(loads) if loads else None
 ```
 
-### 4.3 Layout Constants
+### 5.3 Layout Constants
 
 ```python
 _LOAD_H_SU      = 2.5    # scene-units for load section height (total)
@@ -226,7 +308,7 @@ _LOAD_MARGIN_SU = 0.6    # scene-units reserved at top for header + legend (~33 
 _LOAD_CHART_SU  = 1.8    # scene-units for the active percentage scale (~99 px)
 ```
 
-### 4.4 Rendering
+### 5.4 Rendering
 
 - **Visualization:** `QPolygonF` drawn from `(ts, load_pct)` pairs.
 - **Per-core color:** Uses `CPU_COLORS[cpu_id]` from `dark_theme.py`.
@@ -234,9 +316,7 @@ _LOAD_CHART_SU  = 1.8    # scene-units for the active percentage scale (~99 px)
 - **Y-axis alignment:** Both the left Y-axis labels and the right load curves use the same
   formula, guaranteeing pixel-perfect alignment at all resolutions.
 
-> *[Screenshot: CPU Load Section showing per-core utilization curves over time]*
-
-### 4.5 Range Summary Integration
+### 5.5 Range Summary Integration
 
 When a range `[t0, t1]` is selected, the load section contributes to the range summary:
 
@@ -250,7 +330,7 @@ for cpu_id in range(NUM_CPUS):
 
 ---
 
-## 5. CPU Frequency Section
+## 6. CPU Frequency Section
 
 > **Status: FUTURE / NOT IMPLEMENTED**
 
@@ -268,11 +348,11 @@ correct height allocation (`_FREQ_H_SU = 0.7` scene-units). No parsing logic for
 
 ---
 
-## 6. Range Selection
+## 7. Range Selection
 <img width="1622" height="264" alt="image" src="https://github.com/user-attachments/assets/8cdfc780-779e-4410-8e6c-ede36607feda" />
 
 
-### 6.1 Selection Model
+### 7.1 Selection Model
 
 The selection state lives **exclusively** in `TimelineViewModel` (Single Source of Truth):
 
@@ -285,7 +365,7 @@ sel_preview: Optional[float]   # Mouse hover preview line position
 
 No local copies exist in any `_SectionView`.
 
-### 6.2 Interaction Flow
+### 7.2 Interaction Flow
 
 ```
 User clicks once  → vm.sel_start = t0; vm.sel_end = None
@@ -297,7 +377,7 @@ User clicks again → vm.sel_end = t1; _compute_range_summary() called
 executing selection logic. When `flag_mode_active` is `False`, all selection interactions
 are bypassed.
 
-### 6.3 Range Summary Metrics
+### 7.3 Range Summary Metrics
 
 ```python
 # timeline_canvas.py
@@ -315,7 +395,7 @@ def _compute_range_summary(t0, t1, td, visible=None) -> List[str]:
 
 > *[Screenshot: Range Selection showing the red selection overlay and the Range Summary panel]*
 
-### 6.4 Visual Constants
+### 7.4 Visual Constants
 
 ```python
 _SEL_H_SU        = 3.8          # scene-units for selection section height
@@ -328,10 +408,10 @@ _PREV_LINE_ALPHA = 80           # preview line alpha
 
 ---
 
-## 7. Thread State Timeline
+## 8. Thread State Timeline
 <img width="1625" height="318" alt="image" src="https://github.com/user-attachments/assets/9a215b5d-a65c-494b-9e66-69ccb5b7f029" />
 
-### 7.1 Layout
+### 8.1 Layout
 
 ```
 _ThreadPickerBar (10 QComboBox widgets)
@@ -341,7 +421,7 @@ _LaneCanvas (QOpenGLWidget)
 
 **Source file:** `core/presentation/screens/components/thread_state_canvas.py`
 
-### 7.2 Constants
+### 8.2 Constants
 
 ```python
 MAX_SLOTS:        int   = 10      # Maximum simultaneously visible thread lanes
@@ -352,22 +432,30 @@ THREAD_HEADER_H:  int   = 22     # Height for '> Thread States' header
 THREAD_ROW_H:     int   = 19     # LANE_H + LANE_GAP + SEP_H
 ```
 
-### 7.3 State Constants and Colors
+### 8.3 State Constants and Colors
 
 ```python
 # core/domain/models/thread_state.py
-STATE_BLOCKED: int = 0   # Thread is waiting (mutex, semaphore, sleep, etc.)
-STATE_READY:   int = 1   # Thread is runnable but not yet scheduled
-STATE_RUNNING: int = 2   # Thread is executing on a CPU core
+STATE_BLOCKED:   int = 0   # Generic blocked (backward compat / unknown cause)
+STATE_READY:     int = 1   # Thread is runnable but not yet scheduled
+STATE_RUNNING:   int = 2   # Thread is executing on a CPU core
+STATE_SLEEPING:  int = 3   # Blocked on a timeout (k_sleep)
+STATE_PENDING:   int = 4   # Blocked on a sync object (semaphore / mutex)
+STATE_SUSPENDED: int = 5   # k_thread_suspend() called
+STATE_DEAD:      int = 6   # k_thread_abort() / natural exit
 
 # thread_state_canvas.py
-COLOR_RUNNING = '#3fb950'   # Green
-COLOR_READY   = '#9ec820'   # Yellow-green
-COLOR_BLOCKED = '#58a6ff'   # Blue
-COLOR_TRACK   = '#1a1e26'   # Empty track background (Overview Mode)
+COLOR_RUNNING   = '#3fb950'   # Green      -- executing on CPU
+COLOR_READY     = '#9ec820'   # Yellow-green -- in ready queue / preempted
+COLOR_BLOCKED   = '#58a6ff'   # Soft blue  -- generic block (backward compat)
+COLOR_SLEEPING  = '#1f6feb'   # Royal blue -- timed sleep (k_sleep_enter)
+COLOR_PENDING   = '#f0883e'   # Orange     -- blocked on mutex/semaphore
+COLOR_SUSPENDED = '#a371f7'   # Purple     -- k_thread_suspend()
+COLOR_DEAD      = '#8b949e'   # Grey       -- aborted / terminated
+COLOR_TRACK     = '#1a1e26'   # Empty track background (Overview Mode)
 ```
 
-### 7.4 Level of Detail (LOD)
+### 8.4 Level of Detail (LOD)
 
 | Mode | Condition | Rendering |
 |------|-----------|-----------|
@@ -377,7 +465,7 @@ COLOR_TRACK   = '#1a1e26'   # Empty track background (Overview Mode)
 This prevents visual clutter at wide zoom levels and enables high-density rendering at
 microsecond zoom.
 
-### 7.5 State Transition Rules
+### 8.5 State Transition Rules
 
 | Event | Rule | New State | Notes |
 |-------|------|-----------|-------|
@@ -392,19 +480,22 @@ microsecond zoom.
 BLOCKING_EVENTS: frozenset = frozenset({
     'mutex_lock_blocking',
     'semaphore_take_blocking',
-    'thread_sched_pend',
     'k_sleep_enter',
 })
+
+Each event maps to a specific state via `BLOCKING_EVENT_STATE`:
+- `k_sleep_enter` -> `STATE_SLEEPING`
+- `mutex_lock_blocking` / `semaphore_take_blocking` -> `STATE_PENDING`
 ```
 
-### 7.6 Slot Management
+### 8.6 Slot Management
 
 - `ThreadStateViewModel.active_slots`: Fixed list of exactly `MAX_SLOTS` TIDs.
 - Initialized to the Top-10 threads ranked by cumulative READY wait time.
 - `swap_lane(slot_idx, new_tid)`: Replaces one lane without affecting others.
 - `all_threads_ranked`: Full pre-sorted list from `ThreadStateMachine.ranked_threads()`.
 
-### 7.7 Viewport Synchronization
+### 8.7 Viewport Synchronization
 
 `set_viewport(t_start, t_end)` is called by the parent `TimelineCanvas` whenever the user
 zooms or pans. `scale_x` and `offset_x` are computed dynamically inside `paintGL()` from
@@ -413,9 +504,9 @@ stale-width bugs.
 
 ---
 
-## 8. Side Panels
+## 9. Side Panels
 
-### 8.1 Thread Legend
+### 9.1 Thread Legend
 <img width="301" height="491" alt="image" src="https://github.com/user-attachments/assets/30ced25d-e8e8-45b9-a4ad-33a032baf331" />
 
 **Source file:** `core/presentation/screens/components/thread_legend.py`
@@ -425,7 +516,7 @@ stale-width bugs.
 - Clicking a thread in the legend highlights its segments in the CPU Cores section.
 
 
-### 8.2 Details Panel
+### 9.2 Details Panel
 <img width="280" height="589" alt="image" src="https://github.com/user-attachments/assets/2caf4de1-53a3-4ad9-afdf-57e8fb2caebd" />
 
 **Source file:** `core/presentation/screens/components/details_panel.py`
@@ -437,8 +528,6 @@ Displays contextual information for the currently selected timeline segment:
 - Utilization percentage (`perf_thread_util`)
 - Priority (`perf_thread_prio`)
 - Migration count at timestamp
-- Stack allocation and HWM at timestamp
-- Heap allocation at timestamp
 
 **System Wide metrics:**
 - Per-core average load (iterates `range(NUM_CPUS)`)
@@ -449,7 +538,7 @@ Displays contextual information for the currently selected timeline segment:
 - Total duration, total events, thread count
 
 
-### 8.3 Signal Wiring
+### 9.3 Signal Wiring
 
 ```python
 # Segment click → Details Panel
@@ -464,12 +553,12 @@ TimelineViewModel.viewport_changed → all _SectionView instances
 
 ---
 
-## 9. Event Table
+## 10. Event Table
 <img width="1631" height="286" alt="image" src="https://github.com/user-attachments/assets/28edba95-f98e-49d6-a6c5-6ace13bbbb89" />
 
 **Source file:** `core/presentation/screens/components/events_grid.py`
 
-### 9.1 Columns
+### 10.1 Columns
 
 | Column | Content |
 |--------|---------|
@@ -479,13 +568,13 @@ TimelineViewModel.viewport_changed → all _SectionView instances
 | CPU | Core ID |
 | Details | Key-value pairs from the event args block |
 
-### 9.2 Sorting and Filtering
+### 10.2 Sorting and Filtering
 
 - Default sort: chronological (ascending timestamp).
 - Column-click sorting via `QSortFilterProxyModel`.
 - Text filter box for event name or thread name substring matching.
 
-### 9.3 Viewport Synchronization
+### 10.3 Viewport Synchronization
 
 When the user selects a range `[t0, t1]` on the timeline, the Events Grid filters to show
 only events within that range. Clicking a row in the Events Grid scrolls the timeline to
@@ -497,7 +586,7 @@ that event's timestamp.
 
 ---
 
-## 10. Viewport Synchronization
+## 11. Viewport Synchronization
 
 All `_SectionView` instances share a single `TimelineViewModel`. Any zoom or pan on any
 section updates the shared ViewModel, which propagates to all other sections via the
@@ -513,7 +602,7 @@ graph LR
     VM --> TSC["ThreadStateCanvas\nset_viewport()"]
 ```
 
-### 10.1 Zoom Controls
+### 11.1 Zoom Controls
 
 | Action | Keyboard / Mouse | Behavior |
 |--------|-----------------|----------|
@@ -525,7 +614,7 @@ graph LR
 | Jump to Start | `◄◄ Start` button | Set `t_start = 0` |
 | Jump to End | `End ►►` button | Set `t_end = total_duration` |
 
-### 10.2 Minimum Range
+### 11.2 Minimum Range
 
 ```python
 MIN_RANGE_S = 1e-4   # 100 µs — minimum visible time range
@@ -535,7 +624,7 @@ Prevents zooming in beyond 100 µs, which would cause rendering artifacts.
 
 ---
 
-## 11. Performance Optimizations
+## 12. Performance Optimizations
 
 | Optimization | Location | Description |
 |---|---|---|
@@ -550,20 +639,20 @@ Prevents zooming in beyond 100 µs, which would cause rendering artifacts.
 
 ---
 
-## 12. Configuration Reference
+## 13. Configuration Reference
 
-### 12.1 Visual Constants (dark_theme.py)
+### 13.1 Visual Constants (dark_theme.py)
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `NUM_CPUS` | `3` | Number of CPU cores |
+| `NUM_CPUS` | `2` | Number of CPU cores |
 | `CPU_COLORS` | `['#58a6ff', '#3fb950', '#e3b341', '#f85149']` | Per-core lane colors |
 | `ZOOM_IN_FACTOR` | `2.0` | Zoom in multiplier |
 | `ZOOM_OUT_FACTOR` | `0.5` | Zoom out multiplier |
 | `PAN_FRACTION` | `0.20` | Pan step as fraction of visible range |
 | `MIN_RANGE_S` | `1e-4` | Minimum visible time range (100 µs) |
 
-### 12.2 Layout Constants (timeline_canvas.py)
+### 13.2 Layout Constants (timeline_canvas.py)
 
 | Constant | Value | Description |
 |----------|-------|-------------|
@@ -575,7 +664,7 @@ Prevents zooming in beyond 100 µs, which would cause rendering artifacts.
 | `_FREQ_H_SU` | `0.7` | Freq section height (scene-units, placeholder) |
 | `_SEL_H_SU` | `3.8` | Selection section height (scene-units) |
 
-### 12.3 Thread State Constants (thread_state_canvas.py)
+### 13.3 Thread State Constants (thread_state_canvas.py)
 
 | Constant | Value | Description |
 |----------|-------|-------------|
@@ -587,36 +676,36 @@ Prevents zooming in beyond 100 µs, which would cause rendering artifacts.
 
 ---
 
-## 13. Diagnostic Workflows
+## 14. Diagnostic Workflows
 
-### 13.1 CPU Saturation
+### 14.1 CPU Saturation
 
 1. Open the **CPU Load Section**.
 2. Look for sustained 100% load on all cores.
 3. Use **Range Selection** to compute average load over the saturated window.
 4. Check the **Top 4 threads** in the range summary to identify the dominant thread.
 
-### 13.2 Scheduling Imbalance
+### 14.2 Scheduling Imbalance
 
 1. Compare per-core load curves in the **CPU Load Section**.
 2. If one core is at 100% while others are idle, the workload is not distributed.
 3. Check thread migration count in the range summary.
 4. Inspect the **CPU Core Lanes** to see which threads are pinned to which cores.
 
-### 13.3 Scheduling Latency
+### 14.3 Scheduling Latency
 
 1. Zoom into the **Thread State Timeline** to Detail Mode (< 100 ms window).
 2. Find a thread that transitions from BLOCKED → READY but stays in READY for a long time.
 3. The READY duration is the scheduling latency.
 4. Use `ThreadStateMachine.ready_wait_time(tid)` to compute cumulative READY time.
 
-### 13.4 Blocking / Wakeup Behavior
+### 14.4 Blocking / Wakeup Behavior
 
 1. In the **Thread State Timeline**, find a BLOCKED segment.
 2. Check the `cause` field in the `StateSegment` (e.g., `k_sleep_enter`, `mutex_lock_blocking`).
 3. Find the corresponding wakeup event in the **Events Grid**.
 
-### 13.5 Priority Inversion
+### 14.5 Priority Inversion
 
 1. Find a high-priority thread stuck in READY while a low-priority thread is RUNNING.
 2. Check if the low-priority thread holds a mutex that the high-priority thread is waiting for.
@@ -624,9 +713,9 @@ Prevents zooming in beyond 100 µs, which would cause rendering artifacts.
 
 ---
 
-## 14. Troubleshooting
+## 15. Troubleshooting
 
-### 14.1 Thread Names Show as "Thread N"
+### 15.1 Thread Names Show as "Thread N"
 
 **Symptom:** Thread blocks in the CPU Core Lanes show generic names like `Thread 5`.
 
@@ -639,7 +728,7 @@ git -C $ZEPHYR_BASE apply zTracer/zephyr_patches/ztracer_ctf_changes.patch
 west build -p always
 ```
 
-### 14.2 Thread State Timeline Shows No Blocks
+### 15.2 Thread State Timeline Shows No Blocks
 
 **Symptom:** Thread State Timeline lanes are empty even in Detail Mode.
 
@@ -649,7 +738,7 @@ west build -p always
 **Fix:** Check the application log for errors from `ThreadStateWorker`. Ensure the trace
 file contains `thread_switched_in/out` and `thread_sched_ready` events.
 
-### 14.3 Range Selection Does Not Work
+### 15.3 Range Selection Does Not Work
 
 **Symptom:** Clicking on the timeline does not start a range selection.
 
@@ -657,12 +746,12 @@ file contains `thread_switched_in/out` and `thread_sched_ready` events.
 
 **Fix:** Click the "Flag Mode" button in the toolbar to deactivate it.
 
-### 14.4 CPU Load Section Shows No Curves
+### 15.4 CPU Load Section Shows No Curves
 
 **Symptom:** The CPU Load section is empty.
 
 **Cause:** The trace does not contain `perf_cpu_load` events. This happens when the probe
 is disabled or the sampling period is too long relative to the trace duration.
 
-**Fix:** Ensure `CONFIG_ZTRACER_PROBE=y` in `prj.conf` and that the trace duration is at
-least `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` (default 2000 ms).
+**Fix:** Ensure `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` in `prj.conf` and that the trace
+duration is at least `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` (default 2000 ms).

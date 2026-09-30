@@ -136,6 +136,7 @@ class TraceData:
     thread_segments: Dict[int, List[tuple]] = field(default_factory=dict)
     total_duration:  float                  = 0.0
     thread_name_map: Dict[int, str]         = field(default_factory=dict)
+    n_cpus:          int                    = 2   # detected from trace by _detect_n_cpus()
 
     # ── Viewport query ────────────────────────────────────────────────────────
 
@@ -327,6 +328,58 @@ class TraceData:
     @property
     def rom_image_events(self) -> List[tuple]:
         return self.events.get('perf_rom_image', [])
+
+    @property
+    def heap_pool_events(self) -> List[tuple]:
+        """Configured heap pool size from perf_heap_pool events.
+
+        Each entry: (ts: float, pool_size: int, 0)
+          pool_size = CONFIG_HEAP_MEM_POOL_SIZE in bytes.
+
+        Empty list for traces captured before the Tier-2 firmware.
+        Falls back to None via heap_pool_size property.
+        """
+        return self.events.get('perf_heap_pool', [])
+
+    @property
+    def heap_pool_size(self) -> Optional[int]:
+        """Return the configured heap pool size in bytes, or None.
+
+        Uses the most recent perf_heap_pool event (arg0 = pool_size).
+        Returns None for old traces that don't emit this event.
+        """
+        ev = self.heap_pool_events
+        return ev[-1][1] if ev else None   # (ts, arg0=pool_size, arg1=0)
+
+    @property
+    def slab_info_events(self) -> List[tuple]:
+        """Per-slab block_size and num_blocks from perf_slab_info events.
+
+        Each entry: (ts: float, arg0: int, arg1: int)
+          arg0 = (slab_idx << 16) | (block_size & 0xFFFF)
+          arg1 = num_blocks (total capacity)
+
+        Empty list for traces captured before the Tier-2 firmware.
+        """
+        return self.events.get('perf_slab_info', [])
+
+    def slab_block_size(self, slab_idx: int) -> int:
+        """Return the block size in bytes for slab_idx.
+
+        block_size is not accessible through the Zephyr v4.3.0 public API.
+        Always returns 64 (the default slab block size used by the probe).
+        """
+        return 64   # Zephyr v4.3.0 public API does not expose block_size
+
+    def slab_num_blocks(self, slab_idx: int) -> Optional[int]:
+        """Return the total block capacity for slab_idx, or None.
+
+        perf_slab_info format: arg0 = slab_idx, arg1 = num_blocks (total).
+        """
+        for _ts, arg0, arg1 in reversed(self.slab_info_events):
+            if arg0 == slab_idx:   # arg0 is now just slab_idx (not packed)
+                return arg1
+        return None
 
     # ── Derived metrics ───────────────────────────────────────────────────────
 
