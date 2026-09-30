@@ -386,7 +386,11 @@ from typing import List, Optional
 
 # Correct: presentation imports domain models only
 from core.domain.models.trace import Segment, TraceData
-from core.presentation.themes.dark_theme import NUM_CPUS, CPU_COLORS
+from core.presentation.themes.dark_theme import CPU_COLORS
+
+# Correct: use td.n_cpus (trace-detected) not NUM_CPUS (UI default)
+for cpu_id in range(td.n_cpus):   # auto-detected from trace
+    ...
 
 # Wrong: domain importing from presentation
 from core.presentation.themes.dark_theme import NUM_CPUS  # WRONG
@@ -413,14 +417,18 @@ def new_event_data(self) -> List[tuple]:
 
 ### 6.6 Adding a New CPU Core
 
-To increase the number of CPU cores from 2 to 3:
+No visualizer code changes are required. The CPU core count is **auto-detected from the
+trace** at parse time by `_detect_n_cpus()` in `strategies.py` and stored in
+`TraceData.n_cpus`. All rendering loops use `td.n_cpus` or `cpu_segs.items()`.
 
-1. **`dark_theme.py`:** Change `NUM_CPUS = 2` to `NUM_CPUS = 3`
-2. **`strategies.py`:** Change `NUM_CPUS = 2` to `NUM_CPUS = 3`
-3. **`prj.conf`:** Change `CONFIG_MP_MAX_NUM_CPUS=2` to `CONFIG_MP_MAX_NUM_CPUS=3`
-4. **Run all 137 tests** to verify no regressions.
+To run a 3-core firmware:
 
-All rendering loops and parsing guards use `range(NUM_CPUS)` — no other code changes needed.
+1. **`prj.conf`:** Set `CONFIG_MP_MAX_NUM_CPUS=3`
+2. **Rebuild and capture** a new trace.
+3. **Load the trace** — the visualizer automatically renders 3 CPU lanes.
+
+`dark_theme.py` keeps `NUM_CPUS = 2` as a UI default for initial widget sizing before
+a trace is loaded. It does not need to be changed.
 
 ---
 
@@ -532,7 +540,7 @@ BLOCKING_EVENTS: frozenset = frozenset({
 import sys
 sys.path.insert(0, '.')
 from core.domain.parsers.line_tokenizer import tokenize_trace_file
-from core.domain.parsers.strategies import build_trace_data, NUM_CPUS
+from core.domain.parsers.strategies import build_trace_data
 
 path = '../trace.txt'
 events = tokenize_trace_file(path)
@@ -540,7 +548,8 @@ print('Event keys:', [k for k in events if not k.startswith('_')])
 
 td = build_trace_data(path, events)
 print('Total segments:', len(td.segments))
-for cpu_id in range(NUM_CPUS):
+print('Detected CPUs:', td.n_cpus)
+for cpu_id in range(td.n_cpus):   # auto-detected from trace
     segs = [s for s in td.segments if s.core_id == cpu_id]
     print(f'  CPU {cpu_id}: {len(segs)} segments')
 ```
@@ -558,7 +567,7 @@ Before submitting a pull request:
 - [ ] No hardcoded pixel values or color strings outside `dark_theme.py`.
 - [ ] No PySide6 imports in `core/domain/` or `core/application/`.
 - [ ] `thread_color()` imported from `trace.py` (not redefined).
-- [ ] `NUM_CPUS` updated in `dark_theme.py`, `strategies.py`, and `prj.conf` if SMP config changed.
+- [ ] `CONFIG_MP_MAX_NUM_CPUS` updated in `prj.conf` if SMP core count changed (visualizer auto-detects from trace — no code changes needed).
 - [ ] New probe events have corresponding accessors in `trace.py`.
 - [ ] New domain logic has unit tests.
 

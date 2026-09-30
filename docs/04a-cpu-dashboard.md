@@ -254,13 +254,15 @@ TraceData.segments (sorted by start_time)
 
 ### 4.6 SMP Configuration
 
-The number of CPU cores is controlled by two constants that must be kept in sync:
+CPU core count is **auto-detected from the trace** at parse time by `_detect_n_cpus()`
+in `strategies.py` and stored in `TraceData.n_cpus`. No manual configuration is required.
 
-| File | Constant | Current Value |
-|------|----------|---------------|
-| `core/presentation/themes/dark_theme.py` | `NUM_CPUS` | `2` |
-| `core/domain/parsers/strategies.py` | `NUM_CPUS` | `2` |
-| `zTracer/prj.conf` | `CONFIG_MP_MAX_NUM_CPUS` | `2` |
+| File | Role |
+|------|------|
+| `core/domain/parsers/strategies.py` | `_detect_n_cpus()` — scans `thread_switched_in/out` + `perf_cpu_load` events; stores result in `TraceData.n_cpus` |
+| `core/domain/models/trace.py` | `TraceData.n_cpus: int = 2` — detected value; default 2 before trace load |
+| `core/presentation/themes/dark_theme.py` | `NUM_CPUS = 2` — UI default only (initial widget sizing before a trace is loaded) |
+| `zTracer/prj.conf` | `CONFIG_MP_MAX_NUM_CPUS` — firmware compile-time constant; **not read by the visualizer** |
 
 **CPU lane colors** (from `CPU_COLORS` in `dark_theme.py`):
 
@@ -321,7 +323,7 @@ _LOAD_CHART_SU  = 1.8    # scene-units for the active percentage scale (~99 px)
 When a range `[t0, t1]` is selected, the load section contributes to the range summary:
 
 ```python
-for cpu_id in range(NUM_CPUS):
+for cpu_id in range(td.n_cpus):   # uses trace-detected core count
     loads = [ld for ts, cid, ld in td.cpu_load_events
              if cid == cpu_id and t0 <= ts <= t1]
     if loads:
@@ -530,7 +532,7 @@ Displays contextual information for the currently selected timeline segment:
 - Migration count at timestamp
 
 **System Wide metrics:**
-- Per-core average load (iterates `range(NUM_CPUS)`)
+- Per-core average load (iterates `range(td.n_cpus)` — auto-detected core count)
 - Total migrations for the thread
 - Exec cycles and total cycles for the core
 
@@ -645,7 +647,7 @@ Prevents zooming in beyond 100 µs, which would cause rendering artifacts.
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `NUM_CPUS` | `2` | Number of CPU cores |
+| `NUM_CPUS` | `2` | UI default (initial sizing before trace load); actual count from `TraceData.n_cpus` |
 | `CPU_COLORS` | `['#58a6ff', '#3fb950', '#e3b341', '#f85149']` | Per-core lane colors |
 | `ZOOM_IN_FACTOR` | `2.0` | Zoom in multiplier |
 | `ZOOM_OUT_FACTOR` | `0.5` | Zoom out multiplier |
