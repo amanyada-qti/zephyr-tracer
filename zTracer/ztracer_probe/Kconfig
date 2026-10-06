@@ -68,3 +68,44 @@ config ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS
 	  Uses cpu_load_metric_get(cpu_id) which is delta-based.
 
 endif # ZTRACER_PROBE_MOD_ENABLED
+
+# ── Function entry/exit tracing (passive, -finstrument-functions) ─────────────
+#
+# GCC inserts __cyg_profile_func_enter/exit calls at every function boundary
+# in the selected scope.  Zero application source changes required.
+#
+# Tier 0 (OFF):  No function tracing.  Default.
+# Tier 1 (APP):  dummy_apps/ only.  Kernel excluded.  ~500–2000 events/sec.
+#                Recommended for first use and demo validation.
+# Tier 2 (ALL):  All app code except kernel and probe.
+#                QEMU/PTY only — UART baud rate will be exceeded on silicon.
+
+choice ZTRACER_FN_TRACE_SCOPE
+	prompt "Function entry/exit trace scope"
+	default ZTRACER_FN_TRACE_OFF
+	depends on ZTRACER_PROBE_MOD_ENABLED
+	help
+	  Controls which source files are compiled with -finstrument-functions.
+	  The two GCC hooks (enter/exit) emit perf_fn_enter / perf_fn_exit CTF
+	  events.  The host-side stack machine in call_timeline.py reconstructs
+	  the nested call tree with exact entry/exit timestamps per thread.
+
+config ZTRACER_FN_TRACE_OFF
+	bool "Disabled (default)"
+
+config ZTRACER_FN_TRACE_APP
+	bool "dummy_apps/ only (Tier 1 — recommended)"
+	help
+	  Applies -finstrument-functions to dummy_apps/ source files only.
+	  The Zephyr kernel, probe, and all other code are excluded.
+	  Suitable for UART and QEMU/PTY.
+
+config ZTRACER_FN_TRACE_ALL
+	bool "All app code except kernel (Tier 2 — QEMU/PTY only)"
+	help
+	  Applies -finstrument-functions to all application code, excluding
+	  the Zephyr kernel and the probe itself.
+	  WARNING: event rate may exceed UART bandwidth on real silicon.
+	  Use only with QEMU/PTY or a high-speed transport (RTT, USB CDC).
+
+endchoice

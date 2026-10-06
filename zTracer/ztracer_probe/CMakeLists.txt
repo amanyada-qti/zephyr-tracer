@@ -9,6 +9,26 @@ if(CONFIG_ZTRACER_PROBE_MOD_ENABLED)
     )
 endif()
 
+# ── Function entry/exit trace hooks ──────────────────────────────────────────
+# Compiled whenever any FN_TRACE tier is active.
+# The hooks use __attribute__((no_instrument_function)) so they are never
+# re-instrumented by GCC, preventing any recursion at the compiler level.
+if(CONFIG_ZTRACER_FN_TRACE_APP OR CONFIG_ZTRACER_FN_TRACE_ALL)
+    target_sources(app PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ztracer_fn_trace.c
+    )
+endif()
+
+# Tier 2: instrument all app code except the kernel and the probe itself.
+# The exclude-file-list prevents the Zephyr kernel and probe from being
+# instrumented, keeping the event rate manageable.
+if(CONFIG_ZTRACER_FN_TRACE_ALL)
+    target_compile_options(app PRIVATE
+        -finstrument-functions
+        "-finstrument-functions-exclude-file-list=/zephyr/kernel/,/zephyr/lib/,/zephyr/subsys/,/ztracer_probe/"
+    )
+endif()
+
 # ── Per-thread heap tracking via linker --wrap ───────────────────────────────
 # Intercepts k_malloc / k_free / k_realloc at link time.
 # Zero Zephyr source changes required.

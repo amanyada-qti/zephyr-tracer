@@ -504,6 +504,67 @@ zooms or pans. `scale_x` and `offset_x` are computed dynamically inside `paintGL
 the actual widget width, making the coordinate mapping immune to construction-time
 stale-width bugs.
 
+### 8.8 Call Timeline Tooltip (Function Tracing)
+
+When `CONFIG_ZTRACER_FN_TRACE_APP=y` is set and the firmware is compiled with
+`-finstrument-functions` on a target source file, the Thread State Timeline tooltip shows
+a **deterministic nested call tree** instead of a statistical sampling result.
+
+**How it works:**
+
+1. `perf_fn_enter` and `perf_fn_exit` events are collected from the trace and pre-sorted
+   by timestamp at trace-load time (O(N log N) once, in `set_trace_data()`).
+2. On every hover over a RUNNING segment, `build_call_timeline()` is called with the
+   current resolver. It filters events by TID, merges enter/exit in timestamp order, and
+   runs a stack machine to produce a nested `FunctionFrame` tree.
+3. `format_call_tree()` renders the tree as indented text with exact durations.
+4. On every hover over a PENDING/SLEEPING segment, `find_open_frame_at()` finds the
+   deepest open frame at the blocking timestamp, and `ancestor_chain()` builds the
+   "Blocked inside" path.
+
+**RUNNING segment tooltip example:**
+```
+RUNNING  [net_rx]  132.80ms
+
+Call timeline (3 frames):
+net_rx_fn  100ms
+└ net_rx_process  90ms
+  └ net_rx_decode  80ms
+
+Events (2):
+  29.601s  isr_enter
+  29.601s  isr_exit
+```
+
+**PENDING segment tooltip example:**
+```
+PENDING  [net_rx]  12.30ms
+Cause: mutex_lock_blocking
+Blocked inside: net_rx_fn → net_rx_process
+```
+
+**Lazy symbol resolution:** Both `format_call_tree()` and `ancestor_chain()` accept
+`resolver=self._resolver`. If a frame's stored name is a raw hex address and the resolver
+is configured, the name is resolved at display time. This means function names are correct
+regardless of whether the ELF was loaded before or after the trace.
+
+**ELF loading paths:**
+- **Option A:** `File → Set ELF path…` in the main window.
+- **Option B:** Load ELF in Heap Profiler + click "Resolve Symbols" — auto-syncs via
+  `HeapProfilerPanel.elf_resolved` signal → `MainWindow._on_heap_elf_resolved()`.
+
+**Required Kconfig:**
+```kconfig
+CONFIG_TRACING_ASYNC=y          # Required — SYNC mode blocks every fn call on UART write
+CONFIG_TRACING_BUFFER_SIZE=4096 # Larger buffer for fn enter/exit event bursts
+CONFIG_ZTRACER_FN_TRACE_APP=y   # Tier 1: instrument one source file
+```
+
+**Source files:**
+- `ztracer_probe/ztracer_fn_trace.c` — firmware hooks
+- `domain/analytics/call_timeline.py` — stack machine + query helpers
+- `presentation/screens/components/thread_state_canvas.py` — tooltip integration
+
 ---
 
 ## 9. Side Panels
@@ -757,3 +818,42 @@ is disabled or the sampling period is too long relative to the trace duration.
 
 **Fix:** Ensure `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` in `prj.conf` and that the trace
 duration is at least `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` (default 2000 ms).
+
+### 15.5 Call Timeline Shows Hex Addresses Instead of Function Names
+
+**Symptom:** The call timeline tooltip shows `0x40002de8` instead of function names like
+`net_rx_fn`.
+
+**Cause:** The ELF symbol resolver is not configured. The `ElfSymbolResolver` used by the
+Thread State Canvas has no ELF path set, so `resolve(addr)` returns `f'0x{addr:08x}'`.
+
+**Fix (Option A):** Use `File → Set ELF path…` in the main window to load the ELF directly.
+
+**Fix (Option B):** Open the Heap Profiler (`Ctrl+H`), set the ELF path in the ELF field,
+and click "Resolve Symbols". The `elf_resolved` signal automatically syncs the ELF path
+to the CPU Dashboard resolver.
+
+**Note:** The lazy resolution mechanism in `format_call_tree()` and `ancestor_chain()`
+ensures that function names are resolved on the **next hover** after the ELF is loaded —
+no trace reload is required.
+
+### 15.6 Call Timeline Shows No Frames
+
+**Symptom:** The RUNNING segment tooltip shows no "Call timeline" section at all.
+
+**Cause:** Either `CONFIG_ZTRACER_FN_TRACE_APP=y` was not set in `prj.conf`, or the
+target source file was not compiled with `-finstrument-functions` (check
+`compile_commands.json`).
+
+**Fix:**
+```bash
+# Verify -finstrument-functions is in compile_commands.json
+python3 -c "
+import json
+data = json.load(open('build/compile_commands.json'))
+for e in data:
+    if 'dummy_network.c' in e.get('file', ''):
+        print('finstrument:', 'finstrument-functions' in e['command'])
+"
+# Expected: finstrument: True
+```

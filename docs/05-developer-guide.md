@@ -352,7 +352,7 @@ python ztracer_visualizer/live/main.py --ctf ctf/ --interval 2.0
 1. Identify affected files (domain, application, infrastructure, presentation).
 2. Write/modify domain logic (pure Python, no UI).
 3. Write unit tests in `core/tests/`.
-4. Run all 137 tests — all must pass.
+4. Run all 163 tests — all must pass.
 5. Update the presentation layer (UI widgets).
 6. Manual UI test (launch visualizer).
 
@@ -444,10 +444,11 @@ python core/tests/domain/test_analytics.py -v
 python core/tests/domain/test_thread_state.py -v
 python core/tests/domain/test_call_chain_ledger.py -v
 python core/tests/domain/test_live_fixes.py -v
+python core/tests/domain/test_call_timeline.py -v
 python core/tests/application/test_layout_manager.py -v
 ```
 
-**Total: 137 tests. All must pass before any PR.**
+**Total: 163 tests. All must pass before any PR.**
 
 ### 7.2 Test Suite Overview
 
@@ -458,6 +459,7 @@ python core/tests/application/test_layout_manager.py -v
 | `test_thread_state.py` | 24 | State machine rules, `StateSegment` invariants, blocking event handling |
 | `test_call_chain_ledger.py` | 27 | `CallChainLedger` build, cross-chain free attribution, `LedgerNode` accounting |
 | `test_live_fixes.py` | 31 | Live-mode incremental update edge cases |
+| `test_call_timeline.py` | 26 | `FunctionFrame`, `build_call_timeline()`, stack machine edge cases, query helpers |
 | `test_layout_manager.py` | 17 | `LayoutManager` CRUD, `LayoutStoreAdapter` round-trip, JSON persistence |
 
 ### 7.3 Writing New Tests
@@ -512,7 +514,53 @@ The QSplitter handles layout automatically — no Y-coordinate changes needed in
 3. **Add parsing** in `line_tokenizer.py`.
 4. **Add a test** in `test_analytics.py`.
 
-### 8.3 Adding a New Blocking Event
+### 8.3 Adding a New Function-Trace Target File
+
+The Tier 1 function tracing (`CONFIG_ZTRACER_FN_TRACE_APP=y`) instruments exactly one
+source file with `-finstrument-functions`. To change the instrumented file:
+
+**Step 1:** Edit `dummy_apps/CMakeLists.txt`. Change the `_NET_SRC` path and the
+`CONFIG_DUMMY_*_ENABLED` condition to match the new target:
+
+```cmake
+# Example: instrument dummy_sensor.c instead of dummy_network.c
+if(CONFIG_ZTRACER_FN_TRACE_APP AND CONFIG_DUMMY_SENSOR_ENABLED)
+    set(_SENSOR_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/dummy_sensor/dummy_sensor.c)
+    set_source_files_properties(${_SENSOR_SRC}
+        DIRECTORY ${CMAKE_SOURCE_DIR}
+        PROPERTIES COMPILE_OPTIONS "-finstrument-functions")
+endif()
+```
+
+**Critical:** Always use `DIRECTORY ${CMAKE_SOURCE_DIR}`. Without it, the property is set
+in the `dummy_apps/` scope and is invisible to the `app` target — the flag is silently
+dropped from all compile commands.
+
+**Step 2:** Rebuild and verify:
+```bash
+west build -b qemu_cortex_a53/qemu_cortex_a53/smp -p always . -- -DQEMU_PTY=y
+
+# Verify the flag is applied
+python3 -c "
+import json
+data = json.load(open('build/compile_commands.json'))
+for e in data:
+    if 'dummy_sensor.c' in e.get('file', ''):
+        print('finstrument:', 'finstrument-functions' in e['command'])
+"
+# Expected: finstrument: True
+```
+
+**Step 3:** Update the comment in `dummy_apps/CMakeLists.txt` to reflect the new target.
+
+**Rationale for scoping to one file:** High-frequency threads (`cam_encoder`, `cam_isp`,
+`aud_decoder`) generate thousands of `perf_fn_enter/exit` events per second. Instrumenting
+all of `dummy_apps/` floods the 4096-byte async trace buffer, causing `perf_tid_map` and
+`perf_cs_thread` events to be dropped — resulting in unresolved thread names and an empty
+CPU Flame Graph.
+
+### 8.4 Adding a New Blocking Event
 
 1. **Add to `BLOCKING_EVENTS`** in `thread_state.py`:
 ```python
@@ -562,7 +610,7 @@ for cpu_id in range(td.n_cpus):   # auto-detected from trace
 
 Before submitting a pull request:
 
-- [ ] All 137 tests pass (run all 6 test files — see §7.1).
+- [ ] All 163 tests pass (run all 7 test files — see §7.1).
 - [ ] SPDX license header present in all new files.
 - [ ] No hardcoded pixel values or color strings outside `dark_theme.py`.
 - [ ] No PySide6 imports in `core/domain/` or `core/application/`.

@@ -80,6 +80,7 @@ kernel internals**:
 | **Virtual/Physical address space** | VAS and PAS sizes | `perf_vas_pas` events |
 | **Demand paging** | Page fault count and free page frames | `perf_page_faults/frames` events |
 | **ISR tracking** | Interrupt service routine enter/exit events | `isr_enter/exit` events |
+| **Function entry/exit tracing** | Deterministic per-function call timeline with exact entry/exit timestamps | `CONFIG_ZTRACER_FN_TRACE_APP/ALL` |
 
 ### 1.2.2 Visualizer Features
 
@@ -106,6 +107,7 @@ kernel internals**:
 | **Live Streaming Mode** | All | Real-time dashboard updated as trace data arrives |
 | **Post-Process Mode** | All | Offline analysis of captured `.txt` trace files |
 | **Symbol Resolution** | Heap Profiler | `addr2line` integration for function name resolution |
+| **Call Timeline Tooltip** | CPU Dashboard | Per-thread nested call tree on RUNNING/PENDING segment hover (requires `-finstrument-functions`) |
 
 ---
 

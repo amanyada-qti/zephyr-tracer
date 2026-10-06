@@ -92,14 +92,16 @@ ztracer_probe/
 ├── Kconfig                     ← Probe-specific Kconfig options
 ├── CMakeLists.txt              ← Probe CMake build
 ├── ztracer_probe_mod.c         ← Probe implementation (periodic sampling + heap hooks)
-└── ztracer_probe_mod.h         ← Public probe API
+├── ztracer_probe_mod.h         ← Public probe API
+└── ztracer_fn_trace.c          ← GCC -finstrument-functions hooks (NEW)
 ```
 
 | File | Purpose | Ownership |
 |------|---------|-----------|
 | `ztracer_probe_mod.c` | Background service thread; periodic `perf_*` events + `__wrap_k_malloc/free` heap hooks | Firmware team |
 | `ztracer_probe_mod.h` | Public API: `ztracer_probe_mod_init()`, `ztracer_probe_mod_start()`, `ztracer_probe_mod_stop()` | Firmware team |
-| `Kconfig` | `CONFIG_ZTRACER_PROBE_MOD_*` option definitions | Firmware team |
+| `ztracer_fn_trace.c` | `__cyg_profile_func_enter/exit` hooks; emits `perf_fn_enter/exit` CTF events | Firmware team |
+| `Kconfig` | `CONFIG_ZTRACER_PROBE_MOD_*` + `ZTRACER_FN_TRACE_SCOPE` option definitions | Firmware team |
 
 ### Probe Kconfig Options
 
@@ -113,6 +115,9 @@ ztracer_probe/
 | `CONFIG_ZTRACER_PROBE_MOD_PRIO` | `3` | Probe monitor thread priority |
 | `CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO` | `10` | CPU load monitor thread priority |
 | `CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` | `1000` | CPU load sampling interval |
+| `CONFIG_ZTRACER_FN_TRACE_OFF` | default | Function tracing disabled (Tier 0) |
+| `CONFIG_ZTRACER_FN_TRACE_APP` | — | Instrument one source file only (Tier 1) |
+| `CONFIG_ZTRACER_FN_TRACE_ALL` | — | Instrument all app code except kernel (Tier 2, QEMU/PTY only) |
 
 ---
 
@@ -175,7 +180,8 @@ core/domain/
     ├── __init__.py
     ├── execution_profiler.py   ← hot_functions(), thread_callstack_samples()
     ├── heap_replayer.py        ← Per-thread outstanding heap bytes timeline
-    └── call_chain_ledger.py    ← CallChainLedger, LedgerNode, build_ledger_from_trace()
+    ├── call_chain_ledger.py    ← CallChainLedger, LedgerNode, build_ledger_from_trace()
+    └── call_timeline.py        ← FunctionFrame, build_call_timeline(), format_call_tree()
 ```
 
 ### models/trace.py
@@ -244,6 +250,8 @@ regardless of trace file size (1–5 GB).
 | `_thread_names` | `dict` | `{thread_idx: name_str}` |
 | `_native_tid_to_name` | `dict` | `{tid_32: name_str}` |
 | `_alloc_callstacks` | `dict` | `{seq: {'ts', 'tid', 'size', 'frames'}}` |
+| `perf_fn_enter` | `list` | `[(ts, addr_lo32, tid_lo32), ...]` |
+| `perf_fn_exit` | `list` | `[(ts, addr_lo32, tid_lo32), ...]` |
 | `_thread_heap_peak` | `dict` | `{tid_32: peak_bytes}` |
 
 All other `perf_*` named events are stored generically as `events[name].append((ts, arg0, arg1))`.
@@ -261,8 +269,9 @@ All other `perf_*` named events are stored generically as `events[name].append((
 | **5** | `native_in` + `native_out` only | ⚠️ Minimal — no probe, no CPU IDs |
 | **6** | No usable events | ❌ Empty result |
 
-**Key constant:** `NUM_CPUS = 2` — number of CPU cores. Must match `CONFIG_MP_MAX_NUM_CPUS`
-in `prj.conf` and `NUM_CPUS` in `dark_theme.py`.
+**Note:** `NUM_CPUS` was removed from `strategies.py`. CPU core count is now auto-detected
+at parse time via `_detect_n_cpus()` and stored in `TraceData.n_cpus`. `dark_theme.py`
+keeps `NUM_CPUS=2` as a UI default only (before trace load).
 
 ### parsers/thread_state_machine.py
 
@@ -309,6 +318,26 @@ Never goes below 0. Track `peak_bytes`. Emit `(ts, current_bytes)` at each event
 | `LedgerNode` | One call-chain node: `alloc_bytes`, `freed_bytes`, `released_bytes`, `cross_frees` |
 | `CallChainLedger` | Aggregates `AllocRecord` objects into a tree of `LedgerNode` per thread |
 | `build_ledger_from_trace(trace_data)` | Top-level entry point; returns the ledger root per thread |
+
+### analytics/call_timeline.py
+
+**Purpose:** Host-side stack machine that reconstructs per-thread call trees from flat
+`perf_fn_enter/exit` event streams emitted by GCC `-finstrument-functions`.
+
+| Symbol | Description |
+|--------|-------------|
+| `FunctionFrame` | One function invocation: `addr`, `name`, `enter_ts`, `exit_ts`, `depth`, `parent`, `children` |
+| `build_call_timeline(fn_enter, fn_exit, tid, resolver=None)` | Stack machine → `List[FunctionFrame]` root frames |
+| `frames_in_range(roots, t_start, t_end)` | Returns frames overlapping `[t_start, t_end]` |
+| `find_open_frame_at(roots, ts)` | Returns deepest open frame at timestamp `ts` (for "Blocked inside" tooltip) |
+| `ancestor_chain(frame, resolver=None)` | Returns `[root_name, ..., frame_name]` path with lazy symbol resolution |
+| `format_call_tree(frames, max_lines=12, resolver=None)` | Formats frames as indented text for tooltip display with lazy symbol resolution |
+
+**Lazy symbol resolution:** Both `format_call_tree()` and `ancestor_chain()` accept an
+optional `resolver` parameter. If a frame's stored name is a raw hex address and a
+configured resolver is available, the name is resolved at display time (on every hover).
+This ensures function names are correct regardless of whether the ELF was loaded before
+or after the trace.
 
 ---
 
@@ -466,13 +495,14 @@ core/tests/
 │   ├── test_analytics.py         ← 15 tests: ExecutionProfiler, HeapReplayer
 │   ├── test_thread_state.py      ← 24 tests: state machine, segment invariants
 │   ├── test_call_chain_ledger.py ← 27 tests: CallChainLedger, cross-chain frees, ledger nodes
-│   └── test_live_fixes.py        ← 31 tests: live-mode edge cases
+│   ├── test_live_fixes.py        ← 31 tests: live-mode edge cases
+│   └── test_call_timeline.py     ← 26 tests: FunctionFrame, stack machine, query helpers
 └── application/
     ├── __init__.py
     └── test_layout_manager.py    ← 17 tests: LayoutManager, LayoutStoreAdapter
 ```
 
-**Total: 137 tests. All must pass before any PR.**
+**Total: 163 tests. All must pass before any PR.**
 
 | Test File | Tests | Coverage |
 |-----------|-------|----------|
@@ -481,6 +511,7 @@ core/tests/
 | `test_thread_state.py` | 24 | State machine rules, `StateSegment` invariants, blocking event handling |
 | `test_call_chain_ledger.py` | 27 | `CallChainLedger` build, cross-chain free attribution, `LedgerNode` accounting |
 | `test_live_fixes.py` | 31 | Live-mode incremental update edge cases |
+| `test_call_timeline.py` | 26 | `FunctionFrame`, `build_call_timeline()`, edge cases, query helpers |
 | `test_layout_manager.py` | 17 | `LayoutManager` CRUD, `LayoutStoreAdapter` round-trip, JSON persistence |
 
 ### Running Tests
@@ -493,6 +524,7 @@ python core/tests/domain/test_analytics.py -v
 python core/tests/domain/test_thread_state.py -v
 python core/tests/domain/test_call_chain_ledger.py -v
 python core/tests/domain/test_live_fixes.py -v
+python core/tests/domain/test_call_timeline.py -v
 python core/tests/application/test_layout_manager.py -v
 ```
 
@@ -543,7 +575,7 @@ scenario selectors — see **[`dummy_apps/README.md`](../dummy_apps/README.md)**
 
 | Change | Files to Modify | Tests to Run |
 |--------|----------------|--------------|
-| Add a new CPU core | `dark_theme.py` (NUM_CPUS), `strategies.py` (NUM_CPUS), `prj.conf` (CONFIG_MP_MAX_NUM_CPUS) | All 137 tests |
+| Add a new CPU core | `dark_theme.py` (NUM_CPUS), `prj.conf` (CONFIG_MP_MAX_NUM_CPUS) | All 163 tests |
 | Add a new probe event | `line_tokenizer.py`, `trace.py` (accessor), `memory_dashboard.py` or relevant widget | `test_parsers.py` |
 | Add a new blocking event | `thread_state.py` (BLOCKING_EVENTS + BLOCKING_EVENT_STATE) | `test_thread_state.py` |
 | Add a new thread state lane | `thread_state_viewmodel.py` (MAX_SLOTS), `thread_state_canvas.py` | `test_thread_state.py` |
@@ -551,6 +583,7 @@ scenario selectors — see **[`dummy_apps/README.md`](../dummy_apps/README.md)**
 | Add a new timeline section | `timeline_canvas.py` (new `_TimelineSection` subclass) | Manual UI test |
 | Add a new memory metric | `trace.py` (property), `memory_dashboard.py` (`_refresh_*`) | `test_analytics.py` |
 | Change sampling period | `prj.conf` (`CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS`) | Firmware rebuild |
+| Change function-trace target file | `dummy_apps/CMakeLists.txt` (change `_NET_SRC` path and `CONFIG_DUMMY_*_ENABLED` condition) | Firmware rebuild |
 
 ### 3.11.3 Files That Must Never Be Modified
 

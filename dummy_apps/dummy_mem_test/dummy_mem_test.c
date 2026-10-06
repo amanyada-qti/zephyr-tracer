@@ -91,25 +91,12 @@
  * sleep guarantees the probe is fully up and the first k_thread_foreach()
  * interval has fired before any allocation is attempted.
  */
-#define MEM_TEST_WARMUP_MS   2000U
+#define MEM_TEST_WARMUP_MS   5000U
 
-/* Quiet gap between successive 3-iteration batches.
- *
- * The A/B/C/D chain is a one-shot workload: 3 iterations complete in
- * ~600 ms (3 × 200 ms).  If the trace capture starts after that window,
- * no allocations are visible in the ledger.
- *
- * Repeating the batch every MEM_TEST_BATCH_GAP_MS ensures that at least
- * one batch always falls inside any capture window of reasonable length
- * (default 46 s → ~5 batches guaranteed).
- *
- * The ledger numbers within a single batch remain small and hand-verifiable:
- *   Scenario 1: A alloc=30 freed=30 outstanding=0, D released=45 B
- * Use the UI time-range filter to isolate a single batch if needed.
- *
- * Set to 0 to run the batch only once (original one-shot behaviour).
+/* One-shot: the A/B/C/D chain fires exactly MEM_TEST_ITERATIONS times,
+ * then the thread exits cleanly.  Zephyr marks it DEAD — no hang, no
+ * instability.  The probe continues running on its own thread.
  */
-#define MEM_TEST_BATCH_GAP_MS  8000U
 
 #define MEM_TEST_SIZE_A      10U   /* A allocates 10 B */
 #define MEM_TEST_SIZE_B      15U   /* B allocates 15 B */
@@ -231,22 +218,16 @@ static __noinline void mt_func_a(uint32_t iter)
 
 /* ── Thread entry ────────────────────────────────────────────────────────────
  *
- * Runs the A/B/C/D chain in periodic batches of MEM_TEST_ITERATIONS.
+ * Runs the A/B/C/D chain exactly MEM_TEST_ITERATIONS times, then exits.
  *
- * Timeline per batch:
- *   [warmup or batch-gap sleep]
+ * Timeline:
+ *   [2000 ms warmup — probe + UART fully up]
  *   iter 1: mt_func_a → 4 k_malloc/k_free → k_sleep(200 ms)
  *   iter 2: mt_func_a → 4 k_malloc/k_free → k_sleep(200 ms)
  *   iter 3: mt_func_a → 4 k_malloc/k_free → k_sleep(200 ms)
- *   [MEM_TEST_BATCH_GAP_MS quiet gap]
- *   [repeat]
+ *   [thread returns → Zephyr marks it DEAD, no hang]
  *
- * With MEM_TEST_BATCH_GAP_MS=8000 and a 46 s capture, ~5 batches are
- * guaranteed to be captured regardless of when the capture starts.
- *
- * The ledger numbers within a single batch are small and hand-verifiable
- * (Scenario 1: A alloc=30 freed=30 outstanding=0, D released=45 B).
- * Use the UI time-range filter to isolate a single batch if needed.
+ * Total active time: ~2600 ms.  Capture the trace within that window.
  */
 static void mem_test_fn(void *p1, void *p2, void *p3)
 {
@@ -255,18 +236,15 @@ static void mem_test_fn(void *p1, void *p2, void *p3)
 	/* Wait for probe + UART to be fully up (see MEM_TEST_WARMUP_MS comment) */
 	k_sleep(K_MSEC(MEM_TEST_WARMUP_MS));
 
-	while (mem_test_running) {
-		/* ── One batch of MEM_TEST_ITERATIONS allocations ─────────── */
-		for (uint32_t iter = 1U; iter <= MEM_TEST_ITERATIONS; iter++) {
-			mt_func_a(iter);
-			k_sleep(K_MSEC(200));   /* clean separation between iterations */
-		}
-
-		/* ── Quiet gap before next batch ──────────────────────────── */
-		if (MEM_TEST_BATCH_GAP_MS > 0U) {
-			k_sleep(K_MSEC(MEM_TEST_BATCH_GAP_MS));
-		}
+	/* Run exactly MEM_TEST_ITERATIONS times, then exit cleanly. */
+	for (uint32_t iter = 1U; iter <= MEM_TEST_ITERATIONS; iter++) {
+		mt_func_a(iter);
+		k_sleep(K_MSEC(2000));   /* 2 s separation — visible in heap profiler */
 	}
+
+	/* Thread returns here — Zephyr marks it DEAD automatically.
+	 * No k_thread_abort() needed; no hang; no instability. */
+	mem_test_running = false;
 }
 
 /* ── Module init ─────────────────────────────────────────────────────────────

@@ -272,6 +272,19 @@ def tokenize_trace_file(path: str) -> dict:
             events[name].append((ts, _tidx, _depth, _pc))
             continue
 
+        # ── 5e. Function entry/exit tracing (-finstrument-functions) ──────────
+        # Emitted by ztracer_fn_trace.c when CONFIG_ZTRACER_FN_TRACE_APP/ALL=y.
+        #   arg0 = function address (lower 32 bits of this_fn)
+        #   arg1 = raw TID         (lower 32 bits of k_current_get())
+        # Stored as (ts, addr, tid_lo32) — same tuple shape for both events.
+        if name == 'perf_fn_enter':
+            events[name].append((ts, arg0 & 0xFFFFFFFF, arg1 & 0xFFFFFFFF))
+            continue
+
+        if name == 'perf_fn_exit':
+            events[name].append((ts, arg0 & 0xFFFFFFFF, arg1 & 0xFFFFFFFF))
+            continue
+
         # ── 5f. Allocation-site call stacks ───────────────────────────────────
         if name == 'perf_heap_alloc_seq':
             _seq = arg0 & 0x00FFFFFF
@@ -355,6 +368,46 @@ def tokenize_trace_file(path: str) -> dict:
             _thread_names[idx] = _tid_to_name[tid]
         else:
             _thread_names[idx] = f'thread_{idx}'
+
+    # ── Investigation 2 Fix: Retroactive heap TID → name resolution ──────────
+    # Root cause (confirmed): Under CONFIG_TRACING_ASYNC, the async ring buffer
+    # drains events in non-deterministic order across CPUs.  A
+    # perf_heap_tid_alloc event from cam_encoder may be written to UART before
+    # the probe's perf_tid_map event for cam_encoder, even if the probe emitted
+    # the mapping first.
+    #
+    # The existing loop above already handles threads that ARE in _idx_to_tid
+    # (Priority 2: native scheduler join via _tid_to_name).  This second pass
+    # handles the edge case where a thread appears in perf_heap_tid_alloc but
+    # has NO perf_tid_map entry at all — i.e., the thread was created after the
+    # probe's first k_thread_foreach() interval but allocated heap memory before
+    # the next discovery interval fires.
+    #
+    # For each such orphaned TID, we inject a synthetic perf_tid_map entry
+    # using the native scheduler name (_tid_to_name), so that
+    # _build_tid_to_idx() in memory_dashboard.py can resolve the name correctly.
+    #
+    # Synthetic indices start after the last probe-assigned index to avoid
+    # colliding with real probe indices (0..ZT_MAX_THREADS-1 = 0..19).
+    _tid_to_idx_rev: Dict[int, int] = {tid: idx for idx, tid in _idx_to_tid.items()}
+    _next_synth_idx: int = (max(_idx_to_tid.keys(), default=-1) + 1) if _idx_to_tid else 0
+
+    for _ev_name in ('perf_heap_tid_alloc', 'perf_heap_tid_free'):
+        for _ts_ev, _arg0_ev, _arg1_ev in events.get(_ev_name, []):
+            _heap_tid = int(_arg0_ev) & 0xFFFFFFFF
+            if _heap_tid not in _tid_to_idx_rev:
+                # This TID has no perf_tid_map entry.
+                # If we have a native scheduler name for it, inject a synthetic
+                # mapping so the heap profiler can resolve the thread name.
+                if _heap_tid in _tid_to_name:
+                    _idx_to_tid[_next_synth_idx]    = _heap_tid
+                    _thread_names[_next_synth_idx]  = _tid_to_name[_heap_tid]
+                    _tid_to_idx_rev[_heap_tid]       = _next_synth_idx
+                    # Inject a synthetic perf_tid_map event at t=0 so that
+                    # _build_tid_to_idx() in TraceData finds the mapping.
+                    events['perf_tid_map'].append(
+                        (0.0, _next_synth_idx, _heap_tid))
+                    _next_synth_idx += 1
 
     result = dict(events)
     result['_thread_names']       = _thread_names

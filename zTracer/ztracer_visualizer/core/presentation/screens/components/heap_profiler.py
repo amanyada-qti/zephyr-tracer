@@ -1163,6 +1163,10 @@ class HeapProfilerPanel(QWidget):
       - CPU Flame Graph (width = sample count)
     """
 
+    # Emitted when "Resolve Symbols" completes successfully.
+    # Carries the ELF file path so MainWindow can sync the CPU Dashboard resolver.
+    elf_resolved = Signal(str)
+
     def __init__(self, mode: str = 'post_process', parent=None):
         super().__init__(parent)
         self._mode = mode
@@ -1898,6 +1902,12 @@ class HeapProfilerPanel(QWidget):
             self._progress_lbl.setVisible(True)
         else:
             self._progress_lbl.setVisible(False)
+        # Notify MainWindow so it can sync the ELF path to the CPU Dashboard
+        # resolver.  This allows the Thread State Canvas call timeline tooltip
+        # to resolve function names without requiring the user to also set the
+        # ELF path via File → Set ELF path… in the main window.
+        if self._resolver.elf_path:
+            self.elf_resolved.emit(self._resolver.elf_path)
         # Refresh all views that depend on resolved symbols
         self._model.beginResetModel()
         self._model.endResetModel()

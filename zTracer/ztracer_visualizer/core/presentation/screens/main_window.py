@@ -128,6 +128,13 @@ class MainWindow(QMainWindow):
         self._heap      = HeapProfilerPanel(mode=self._mode)
         self._heap.setWindowTitle('Heap Profiler')
         self._heap.resize(1200, 700)
+        # Sync ELF path from Heap Profiler to CPU Dashboard resolver.
+        # When the user loads an ELF in the Heap Profiler and clicks
+        # "Resolve Symbols", the elf_resolved signal fires and we update
+        # self._resolver so the Thread State Canvas call timeline tooltip
+        # can resolve function names without requiring a separate
+        # File → Set ELF path… step in the main window.
+        self._heap.elf_resolved.connect(self._on_heap_elf_resolved)
 
         # ── Global dashboard scroll container ─────────────────────────────────
         # Wraps TimelineCanvas + EventsGrid in one vertically scrollable area
@@ -538,6 +545,24 @@ class MainWindow(QMainWindow):
         # Configure the shared resolver and propagate to the thread state canvas
         self._resolver.set_elf(path)
         if (self._timeline._thread_state_section is not None):
+            self._timeline._thread_state_section.set_resolver(self._resolver)
+
+    def _on_heap_elf_resolved(self, elf_path: str) -> None:
+        """Sync the ELF path from Heap Profiler to the CPU Dashboard resolver.
+
+        Called when the user loads an ELF in the Heap Profiler window and
+        clicks "Resolve Symbols".  Updates self._resolver (ElfSymbolResolver)
+        and propagates it to the Thread State Canvas so the call timeline
+        tooltip resolves function names without requiring a separate
+        File → Set ELF path… step in the main window.
+
+        This is the cross-window sync fix for Issue 4 (function names showing
+        as hex addresses in the CPU Dashboard call timeline tooltip).
+        """
+        if not elf_path:
+            return
+        self._resolver.set_elf(elf_path)
+        if self._timeline._thread_state_section is not None:
             self._timeline._thread_state_section.set_resolver(self._resolver)
 
     def _set_elf_dialog(self) -> None:

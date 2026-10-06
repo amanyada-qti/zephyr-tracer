@@ -872,9 +872,9 @@ class MemoryDashboard(QWidget):
 
     # ── Private build methods ───────────────────────────────────────────────
     def _update_title_badge(self, td: TraceData) -> None:
+        badge = 'Memory Dashboard  \u2014  Stack \u00b7 Heap \u00b7 Slab \u00b7 Dynamic RAM \u00b7 System'
         if td.mmu_enabled:
-            badge = (f'Memory Dashboard  \u2014  '
-                     f'Stack \u00b7 Heap \u00b7 Slab \u00b7 Dynamic RAM \u00b7 System')
+            badge += '  \u00b7 MMU'
         self._title_bar.setText(badge)
 
     def _build_stack_chart(self, td: TraceData, t_end: float) -> None:

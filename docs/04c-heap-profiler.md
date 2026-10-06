@@ -249,6 +249,32 @@ class SymbolResolverWorker(QThread):
 **Performance benefit:** The main Qt event loop is never blocked. A progress label shows
 "Resolving symbols…" while the worker runs.
 
+### 3.3 Cross-Window ELF Sync (`elf_resolved` Signal)
+
+```python
+class HeapProfilerPanel(QWidget):
+    elf_resolved = Signal(str)   # emits ELF path when "Resolve Symbols" completes
+```
+
+When the user loads an ELF in the Heap Profiler and clicks "Resolve Symbols",
+`_on_symbols_resolved()` emits `elf_resolved` with the ELF file path. `MainWindow`
+connects this signal to `_on_heap_elf_resolved()`:
+
+```python
+def _on_heap_elf_resolved(self, elf_path: str) -> None:
+    self._resolver.set_elf(elf_path)
+    if self._timeline._thread_state_section is not None:
+        self._timeline._thread_state_section.set_resolver(self._resolver)
+```
+
+This automatically syncs the ELF path to the CPU Dashboard's `ElfSymbolResolver`, enabling
+function name resolution in the Thread State Timeline call tooltip **without requiring a
+separate `File → Set ELF path…` step** in the main window.
+
+**Two ELF loading paths for the CPU Dashboard:**
+- **Option A:** `File → Set ELF path…` in the main window (direct).
+- **Option B:** Heap Profiler → set ELF → "Resolve Symbols" (auto-syncs via signal).
+
 ### 3.3 Pre-Resolved Symbols in `AllocRecord`
 
 ```python
@@ -793,6 +819,30 @@ Allocations that occur near the end of the trace may not have their free events 
 **Fix:** This is expected behavior for allocations that are freed after the trace ends.
 Focus on allocations that are leaked throughout the entire trace duration, not just at
 the end.
+
+### 10.7 Thread Names Show as `tid_0x{hex}` in Heap Profiler
+
+**Symptom:** The Heap Allocations table shows thread names like `tid_0x4002f3d0` instead
+of resolved names like `cam_encoder`.
+
+**Root Cause (confirmed — Investigation 2):** Under `CONFIG_TRACING_ASYNC`, the async ring
+buffer drains events in non-deterministic order. A `perf_heap_tid_alloc` event from
+`cam_encoder` may be written to UART before the probe's `perf_tid_map` event for
+`cam_encoder`. When the heap profiler tries to resolve `tid_lo32 → thread_idx`, the
+mapping is not yet established.
+
+**Fix (automatic):** `line_tokenizer.py` performs a retroactive second pass after all
+events are processed. For any TID that appears in `perf_heap_tid_alloc` but has no
+`perf_tid_map` entry, a synthetic `perf_tid_map` entry is injected using the native
+scheduler name from `thread_switched_in/out` events. This fix is transparent — no user
+action is required.
+
+**If the issue persists:** Verify that the trace contains native scheduler events with
+thread names:
+```bash
+grep -c "cam_encoder" trace.txt   # Expected: > 0
+grep -c "perf_tid_map" trace.txt  # Expected: > 0
+```
 
 ### 10.6 Symbol Resolution is Very Slow
 

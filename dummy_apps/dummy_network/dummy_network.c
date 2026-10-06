@@ -213,14 +213,14 @@ static void net_rx_fn(void *p1, void *p2, void *p3)
 				allocated++;
 			}
 		}
-		k_sleep(K_MSEC(50));
+		k_sleep(K_MSEC(100));
 		for (i = 0U; i < allocated; i++) {
 			if (pkts[i] != NULL) {
 				k_mem_slab_free(&net_slab, pkts[i]);
 				pkts[i] = NULL;
 			}
 		}
-		k_sleep(K_MSEC(140));
+		k_sleep(K_MSEC(1000));
 	}
 }
 
@@ -247,12 +247,12 @@ static void net_tx_fn(void *p1, void *p2, void *p3)
 		 */
 		uint8_t *tx_buf = net_tx_build_packet();
 		if (tx_buf != NULL) {
-			k_sleep(K_MSEC(30));
+			k_sleep(K_MSEC(100));
 			k_free(tx_buf);
 		} else {
-			k_sleep(K_MSEC(30));
+			k_sleep(K_MSEC(100));
 		}
-		k_sleep(K_MSEC(115));
+		k_sleep(K_MSEC(1000));
 	}
 }
 

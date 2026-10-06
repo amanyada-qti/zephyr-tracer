@@ -56,7 +56,7 @@ from PySide6.QtCore    import Qt, QRect
 from PySide6.QtGui     import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QSizePolicy, QFrame,
+    QSizePolicy, QFrame, QToolTip,
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -66,6 +66,14 @@ from core.domain.models.thread_state import (
 )
 from core.presentation.themes.dark_theme import (
     BG_DARK, BG_PANEL, SEP_COLOR, TEXT_COLOR, DIM_COLOR, GOLD,
+    fmt_time, fmt_bytes,
+)
+from core.domain.analytics.call_timeline import (
+    build_call_timeline,
+    frames_in_range,
+    find_open_frame_at,
+    ancestor_chain,
+    format_call_tree,
 )
 from core.presentation.viewmodels.thread_state_viewmodel import (
     ThreadStateViewModel, MAX_SLOTS,
@@ -219,6 +227,25 @@ class _LaneCanvas(QOpenGLWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setStyleSheet(f'background: {BG_DARK};')
 
+        # QOpenGLWidget stylesheets do NOT propagate to QToolTip — the tooltip
+        # is a top-level window that reads from QApplication.  Set it there.
+        from PySide6.QtWidgets import QApplication
+        _app = QApplication.instance()
+        if _app is not None:
+            _ss = _app.styleSheet() or ''
+            if 'QToolTip' not in _ss:
+                _app.setStyleSheet(
+                    _ss +
+                    'QToolTip {'
+                    '  background-color: #1e2a1e;'
+                    '  color: #e6edf3;'
+                    '  border: 1px solid #3fb950;'
+                    '  padding: 4px 6px;'
+                    '  font-family: monospace;'
+                    '  font-size: 8pt;'
+                    '}'
+                )
+
         # ── Trace data and symbol resolver (optional) ─────────────────────
         # Set via set_trace_data() and set_resolver() after loading.
         # Used to annotate RUNNING blocks with the executing function name
@@ -227,6 +254,22 @@ class _LaneCanvas(QOpenGLWidget):
         self._tid_to_idx: Dict[int, int] = {}   # tid → thread_idx
         self._cs_by_tidx: Dict[int, List] = {}  # tidx → [(ts, pc), ...]
         self._resolver    = None
+
+        # ── Event indices for hover tooltip (built in set_trace_data) ─────
+        # _heap_by_tidx: per-thread sorted [(ts, 'k_malloc'/'k_free', size)]
+        # _sync_events:  global sorted [(ts, event_name)] for mutex/sem/sleep
+        self._heap_by_tidx: Dict[int, List] = {}
+        self._sync_events:  List            = []
+
+        # ── Function entry/exit events for call timeline ───────────────────
+        # Populated from perf_fn_enter / perf_fn_exit when available.
+        # Keyed by raw TID (lo32) — same key used in _build_tooltip().
+        self._fn_enter: List = []   # [(ts, addr, tid_lo32), ...]
+        self._fn_exit:  List = []   # [(ts, addr, tid_lo32), ...]
+
+
+        # Enable hover tooltips
+        self.setMouseTracking(True)
 
 
     def set_trace_data(self, trace_data) -> None:
@@ -250,6 +293,43 @@ class _LaneCanvas(QOpenGLWidget):
         for tidx in cs:
             cs[tidx].sort()
         self._cs_by_tidx = cs
+
+        # ── Build heap event index (per-thread, sorted by ts) ─────────────
+        heap: Dict[int, List] = {}
+        for ts, tid_raw, size in trace_data.events.get('perf_heap_tid_alloc', []):
+            tidx = self._tid_to_idx.get(int(tid_raw) & 0xFFFFFFFF)
+            if tidx is not None:
+                heap.setdefault(tidx, []).append((float(ts), 'k_malloc', int(size)))
+        for ts, tid_raw, size in trace_data.events.get('perf_heap_tid_free', []):
+            tidx = self._tid_to_idx.get(int(tid_raw) & 0xFFFFFFFF)
+            if tidx is not None:
+                heap.setdefault(tidx, []).append((float(ts), 'k_free', int(size)))
+        for tidx in heap:
+            heap[tidx].sort()
+        self._heap_by_tidx = heap
+
+        # ── Build function entry/exit event lists ─────────────────────────
+        self._fn_enter = sorted(
+            (float(ts), int(addr) & 0xFFFFFFFF, int(tid) & 0xFFFFFFFF)
+            for ts, addr, tid in trace_data.events.get('perf_fn_enter', [])
+        )
+        self._fn_exit = sorted(
+            (float(ts), int(addr) & 0xFFFFFFFF, int(tid) & 0xFFFFFFFF)
+            for ts, addr, tid in trace_data.events.get('perf_fn_exit', [])
+        )
+        # ── Build global sync event index (sorted by ts) ──────────────────
+        _SYNC_NAMES = (
+            'mutex_lock_enter', 'mutex_lock_exit', 'mutex_lock_blocking',
+            'mutex_unlock_enter', 'mutex_unlock_exit',
+            'semaphore_take_blocking', 'semaphore_give_enter',
+            'k_sleep_enter', 'isr_enter', 'isr_exit',
+        )
+        sync: List = []
+        for name in _SYNC_NAMES:
+            for ev in trace_data.events.get(name, []):
+                sync.append((float(ev[0]), name))
+        sync.sort()
+        self._sync_events = sync
 
     def set_resolver(self, resolver) -> None:
         """Attach an ELF symbol resolver for PC-to-function-name resolution.
@@ -281,6 +361,204 @@ class _LaneCanvas(QOpenGLWidget):
                 return resolved.split('  ')[0].strip() if '  ' in resolved else resolved
             return f'0x{pc:08x}'
         return ''
+
+    # ── Tooltip helpers ────────────────────────────────────────────────────────
+
+    def _get_events_in_range(self, tidx: int, t_start: float, t_end: float) -> List:
+        """Return up to 10 events in [t_start, t_end] for thread tidx.
+
+        Combines:
+          - Heap events (exact tid match via perf_heap_tid_alloc/free)
+          - Sync events (mutex/semaphore/sleep/ISR by timestamp proximity)
+
+        Returns list of (ts, event_name, detail_str) sorted by ts.
+        """
+        _MAX = 10
+        result: List = []
+
+        # Heap events — exact tid attribution
+        heap_evs = self._heap_by_tidx.get(tidx, [])
+        lo = bisect.bisect_left(heap_evs, (t_start,))
+        for ts, name, size in heap_evs[lo:]:
+            if ts > t_end:
+                break
+            result.append((ts, name, fmt_bytes(size)))
+
+        # Sync events — timestamp proximity (no tid in standard Zephyr CTF)
+        lo = bisect.bisect_left(self._sync_events, (t_start,))
+        for ts, name in self._sync_events[lo:]:
+            if ts > t_end:
+                break
+            result.append((ts, name, ''))
+
+        result.sort()
+        return result[:_MAX]
+
+    def _build_tooltip(self, tid: int, seg, t_end: float) -> str:
+        """Build tooltip text for a hovered state segment.
+
+        RUNNING segments show:
+          - Function name (from perf_cs_thread Frame 0, if ELF loaded)
+          - Sample count in this segment
+          - Kernel events that fired during this segment
+
+        Non-RUNNING segments show:
+          - State name, duration, cause
+        """
+        vm = self._vm
+        thread_name = vm.thread_name(tid)
+        state_name  = _STATE_LABELS.get(seg.state, 'UNKNOWN')
+        end_ts      = seg.end_ts if seg.end_ts is not None else t_end
+        duration    = end_ts - seg.start_ts
+        tidx        = self._tid_to_idx.get(int(tid) & 0xFFFFFFFF)
+
+        lines = [f'{state_name}  [{thread_name}]  {fmt_time(duration)}']
+
+        if seg.state == STATE_RUNNING:
+            # ── Call timeline (from -finstrument-functions) ────────────────
+            if self._fn_enter or self._fn_exit:
+                roots = build_call_timeline(
+                    self._fn_enter, self._fn_exit, tid, self._resolver)
+                seg_frames = frames_in_range(roots, seg.start_ts, end_ts)
+                if seg_frames:
+                    # Pass resolver for lazy name resolution at display time.
+                    # This ensures function names are resolved even when the
+                    # ELF was loaded after the trace (Issue 4 fix).
+                    tree_lines = format_call_tree(
+                        seg_frames, max_lines=10, resolver=self._resolver)
+                    lines.append('')
+                    lines.append(f'Call timeline ({len(seg_frames)} frames):')
+                    lines.extend(tree_lines)
+                else:
+                    # Fall back to sampling-based function name
+                    func = self._get_running_func(tid, seg.start_ts, end_ts)
+                    if func:
+                        samples = self._cs_by_tidx.get(tidx, []) if tidx is not None else []
+                        lo = bisect.bisect_left(samples, (seg.start_ts,))
+                        sample_ts = (samples[lo][0]
+                                     if lo < len(samples) and samples[lo][0] <= end_ts
+                                     else None)
+                        ts_str = f'  (@ {fmt_time(sample_ts)})' if sample_ts else ''
+                        lines.append(f'Function: {func}{ts_str}')
+            else:
+                # No function trace data — use sampling fallback
+                func = self._get_running_func(tid, seg.start_ts, end_ts)
+                if func:
+                    samples = self._cs_by_tidx.get(tidx, []) if tidx is not None else []
+                    lo = bisect.bisect_left(samples, (seg.start_ts,))
+                    sample_ts = (samples[lo][0]
+                                 if lo < len(samples) and samples[lo][0] <= end_ts
+                                 else None)
+                    ts_str = f'  (@ {fmt_time(sample_ts)})' if sample_ts else ''
+                    lines.append(f'Function: {func}{ts_str}')
+                else:
+                    lines.append('Function: (no sample in this segment)')
+
+                # Sample count
+                if tidx is not None:
+                    samples = self._cs_by_tidx.get(tidx, [])
+                    lo = bisect.bisect_left(samples, (seg.start_ts,))
+                    n = sum(1 for ts, _ in samples[lo:] if ts <= end_ts)
+                    lines.append(f'Samples:  {n} in this segment')
+
+            # Kernel events during this segment (always shown)
+            if tidx is not None:
+                evs = self._get_events_in_range(tidx, seg.start_ts, end_ts)
+                if evs:
+                    lines.append('')
+                    lines.append(f'Events ({len(evs)}):')
+                    for ts, name, detail in evs:
+                        detail_str = f'  {detail}' if detail else ''
+                        lines.append(f'  {fmt_time(ts)}  {name}{detail_str}')
+
+        else:
+            cause = seg.cause or ''
+            if cause:
+                lines.append(f'Cause: {cause}')
+
+            # ── "Blocked inside" — deepest open call frame at blocking time ─
+            # Only shown when function trace data is available.
+            if (self._fn_enter or self._fn_exit) and seg.state in (
+                    STATE_PENDING, STATE_SLEEPING):
+                roots = build_call_timeline(
+                    self._fn_enter, self._fn_exit, tid, self._resolver)
+                open_frame = find_open_frame_at(roots, seg.start_ts)
+                if open_frame:
+                    # Pass resolver for lazy name resolution at display time
+                    # (same Issue 4 fix as format_call_tree).
+                    chain = ancestor_chain(open_frame, resolver=self._resolver)
+                    lines.append(f'Blocked inside: {" → ".join(chain)}')
+
+            if getattr(seg, 'tentative', False):
+                lines.append('(tentative — may be retroactively corrected)')
+
+        return '\n'.join(lines)
+
+    def mouseMoveEvent(self, event) -> None:
+        """Show a tooltip describing the hovered state segment."""
+        vm = self._vm
+        sm = vm.sm
+        W  = self.width()
+
+        t_start = vm.t_start
+        t_end   = vm.t_end
+        scale_x = W / max(t_end - t_start, 1e-4)
+        off_x   = -t_start * scale_x
+
+        mx = event.position().x()
+        my = event.position().y()
+
+        # Convert pixel x → time
+        t = (mx - off_x) / max(scale_x, 1e-10)
+
+        # Identify which slot (lane) the cursor is in
+        lane_y = my - THREAD_LANE_ORIGIN
+        if lane_y < 0:
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+
+        slot_idx = int(lane_y // THREAD_ROW_H)
+        if slot_idx >= len(vm.active_slots):
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+
+        # Reject hover in the gap / separator below the lane
+        lane_local_y = lane_y - slot_idx * THREAD_ROW_H
+        if lane_local_y > LANE_H:
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+
+        tid = vm.active_slots[slot_idx]
+        segments = sm.timelines.get(tid, []) if sm is not None else []
+        if not segments:
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+
+        # Binary search: last segment with start_ts <= t
+        idx = bisect.bisect_right(segments, t, key=lambda s: s.start_ts) - 1
+        if idx < 0:
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+
+        seg    = segments[idx]
+        end_ts = seg.end_ts if seg.end_ts is not None else t_end
+        if t > end_ts:
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+
+        text = self._build_tooltip(tid, seg, t_end)
+        QToolTip.showText(event.globalPosition().toPoint(), text, self)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        QToolTip.hideText()
+        super().leaveEvent(event)
 
     # ── Painting ───────────────────────────────────────────────────────────────
 

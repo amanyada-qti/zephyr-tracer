@@ -242,6 +242,50 @@ static void zt_discover_cb(const struct k_thread *thread, void *user_data)
 	(void)zt_get_idx((k_tid_t)thread);
 }
 
+/* ── Investigation 1 Fix (OBSOLETE — kept for reference, DO NOT enable) ─────
+ *
+ * Hypothesis (Investigation 1): The async tracing background thread
+ * ("tracing_thread") is created at K_LOWEST_APPLICATION_THREAD_PRIO (14).
+ * High-frequency application threads at priority 5 (cam_capture, cam_isp,
+ * aud_decoder) were hypothesised to starve the tracing thread, causing the
+ * 4096-byte ring buffer to overflow and silently drop perf_tid_map events.
+ *
+ * Fix attempted: Boost "tracing_thread" to priority 2 at probe startup so it
+ * drains the ring buffer before any application thread can overflow it.
+ *
+ * Result: CONFIRMED OBSOLETE.  After rebuilding and capturing a new trace,
+ * aud_mixer and cam_encoder thread names were still unresolved in the Heap
+ * Profiler.  Direct analysis of trace.txt showed that perf_tid_map events
+ * (109 occurrences) and native scheduler events (aud_mixer: 2816,
+ * cam_encoder: 2424) are BOTH fully present in the file — no events are
+ * dropped.  The root cause is a host-side name resolution path mismatch
+ * (Investigation 2), not firmware-side buffer overflow.
+ *
+ * This code is preserved here for reference only.  Do NOT re-enable without
+ * first confirming that Investigation 2 fix (line_tokenizer.py retroactive
+ * heap TID resolution) does not resolve the issue.
+ *
+ * To re-enable: uncomment the #if 0 / #endif block below and add the call
+ * to ztracer_probe_mod_start() (see the corresponding commented block there).
+ */
+#if 0
+#ifdef CONFIG_TRACING_ASYNC
+static void _zt_boost_tracing_thread_cb(struct k_thread *thread, void *user_data)
+{
+	ARG_UNUSED(user_data);
+	const char *name = k_thread_name_get(thread);
+
+	if (name != NULL && strcmp(name, "tracing_thread") == 0) {
+		/* Boost the async drain thread above all application threads
+		 * so it empties the ring buffer before any app thread can
+		 * overflow it.  Priority 2 is above all app threads (prio 3+)
+		 * but below the probe monitor thread (prio 3 by default). */
+		k_thread_priority_set((k_tid_t)thread, 2);
+	}
+}
+#endif /* CONFIG_TRACING_ASYNC */
+#endif /* 0 — Investigation 1 fix, OBSOLETE */
+
 /* ── Forward declarations ────────────────────────────────────────────────── */
 #if defined(CONFIG_FRAME_POINTER)
 static void _zt_emit_thread_callstack(uint32_t thread_idx, k_tid_t tid);
@@ -705,6 +749,23 @@ int ztracer_probe_mod_start(void)
 		0,
 		K_NO_WAIT);
 	k_thread_name_set(zt_tid, "zt_monitor");
+
+	/* ── Investigation 1 Fix call site (OBSOLETE — DO NOT enable) ───────────
+	 * If re-enabling the priority boost, uncomment the block below.
+	 * See the _zt_boost_tracing_thread_cb definition above for full context.
+	 * CONFIRMED OBSOLETE: the root cause is host-side (Investigation 2 fix
+	 * in line_tokenizer.py), not firmware-side buffer overflow.
+	 */
+#if 0
+#ifdef CONFIG_TRACING_ASYNC
+	/* Boost the async tracing drain thread so it empties the ring buffer
+	 * before high-frequency app threads (prio 5) can overflow it.
+	 * Must be called AFTER k_thread_name_set() so the name is set before
+	 * the foreach callback reads it.
+	 */
+	k_thread_foreach(_zt_boost_tracing_thread_cb, NULL);
+#endif /* CONFIG_TRACING_ASYNC */
+#endif /* 0 — Investigation 1 fix, OBSOLETE */
 
 	return 0;
 }

@@ -83,10 +83,11 @@ graph LR
             CALLSTACK["Call-Stack Samples\nperf_cs_thread"]
         end
 
-        subgraph PUSH["Push Events (on every context switch)"]
+        subgraph PUSH["Push Events (on every context switch / function call)"]
             SWITCH["thread_switched_in\nthread_switched_out\n(cpu_id, thread_id, prio)"]
             MIGRATION["perf_migration\n(thread moved between cores)"]
             HEAP_ALLOC["perf_heap_tid_alloc\nperf_heap_tid_free\n(per-allocation)"]
+            FN_TRACE["perf_fn_enter\nperf_fn_exit\n(per function call/return)\n[CONFIG_ZTRACER_FN_TRACE_APP/ALL]"]
         end
 
         TIMER --> PERIODIC
@@ -110,6 +111,7 @@ graph LR
 | **System Probe** | Every `PERIOD_MS` | `perf_mmu_status`, `perf_guard_band`, `perf_vas_pas`, `perf_page_*` | System config |
 | **Heap Allocation** | Every `k_malloc` / `k_free` | `perf_heap_tid_alloc`, `perf_heap_tid_free` | Per-thread heap |
 | **Call Stack** | Every `PERIOD_MS` | `perf_cs_thread` | CPU flamegraph |
+| **Function Tracing** | Every function call/return (instrumented files only) | `perf_fn_enter`, `perf_fn_exit` | Call timeline tooltip |
 
 ### 2.2.2 CTF Patch
 
@@ -499,7 +501,27 @@ The Thread State Timeline can render thousands of tiny state blocks (RUNNING/REA
 per thread per second. Using `QOpenGLWidget` with GPU-accelerated rendering allows the
 canvas to handle dense timelines at microsecond zoom levels without frame drops.
 
-### 2.8.6 Why Binary Search for Viewport Queries?
+### 2.8.6 Why Async Tracing Mode for Function Tracing?
+
+`CONFIG_TRACING_ASYNC=y` is required when `-finstrument-functions` is enabled
+(`CONFIG_ZTRACER_FN_TRACE_APP/ALL=y`). With synchronous tracing (`CONFIG_TRACING_SYNC=y`),
+every `perf_fn_enter/exit` event would block the calling thread on a UART write — one
+blocking write per function call and return. This would:
+
+1. Severely distort the timing measurements (the whole point of function tracing).
+2. Cause priority inversion — high-priority threads blocked on UART writes.
+
+With async mode, events are queued in a 4096-byte ring buffer and drained by a background
+thread. The calling thread is never blocked.
+
+**Cross-window ELF sync:** The Heap Profiler and the CPU Dashboard use separate resolver
+instances. When the user loads an ELF in the Heap Profiler and clicks "Resolve Symbols",
+`HeapProfilerPanel` emits `elf_resolved = Signal(str)`. `MainWindow` connects this signal
+to `_on_heap_elf_resolved()`, which updates the shared `ElfSymbolResolver` and propagates
+it to the Thread State Canvas. This ensures function names are resolved in the call timeline
+tooltip without requiring a separate `File → Set ELF path…` step.
+
+### 2.8.7 Why Binary Search for Viewport Queries?
 
 `TraceData.segments` is sorted by `start_time` at parse time. The viewport query:
 
