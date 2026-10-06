@@ -317,7 +317,7 @@ def alloc_callstacks(self) -> dict:
 
 ### 4.2 Heap Allocation Table
 
-<img width="1095" height="852" alt="image" src="https://github.com/user-attachments/assets/5fe6599e-d3a1-4338-9375-f2b3fe49f209" />
+<img width="1463" height="947" alt="image" src="https://github.com/user-attachments/assets/6021ced6-923b-4bd2-bf4b-393a7eab737d" />
 
 **Model:** `_AllocTableModel(QAbstractTableModel)`
 
@@ -339,8 +339,7 @@ def alloc_callstacks(self) -> dict:
 
 ### 4.3 Call Stack Panel
 
-<img width="781" height="833" alt="image" src="https://github.com/user-attachments/assets/bc7b74f5-c3bd-4d73-a1e3-d780efee45f3" />
-
+<img width="1096" height="1166" alt="image" src="https://github.com/user-attachments/assets/f8b89f7d-f23c-44bf-9949-6c7643e702ed" />
 
 A `QTextEdit` (read-only) that displays the full resolved call stack for the selected
 allocation:
@@ -355,7 +354,7 @@ Frame N: <thread entry point>
 
 ### 4.4 Leak Report
 
-<img width="785" height="665" alt="image" src="https://github.com/user-attachments/assets/c36b0c0e-05df-4d0f-812a-400405dd182f" />
+<img width="1095" height="654" alt="image" src="https://github.com/user-attachments/assets/fcb3e2bc-10b3-4194-a80d-711dc888fa99" />
 
 A `QTextEdit` (read-only) that displays a summary of all leaked allocations.
 
@@ -381,8 +380,8 @@ Top leaked call paths (by bytes):
 ## 6. Tab 2 — Allocation Flamegraph
 
 ### 5.1 Flamegraph Node Model
-<img width="1893" height="468" alt="image" src="https://github.com/user-attachments/assets/dba88e65-92af-4c83-83b3-b60a2ffaba55" />
 
+<img width="2545" height="618" alt="image" src="https://github.com/user-attachments/assets/1270d94c-c034-41b2-bc1a-b976170d0cb2" />
 
 ```python
 class _FlameNode:
@@ -410,7 +409,7 @@ and the allocation site is the leaf.
 
 ### 5.2 Call-Path Tree Construction
 
-<img width="1900" height="290" alt="image" src="https://github.com/user-attachments/assets/651bc499-f5b7-4ddc-8303-a836677bab89" />
+<img width="2542" height="365" alt="image" src="https://github.com/user-attachments/assets/83b9918e-c183-4a4b-8296-09753210ab05" />
 
 ```python
 def _build_flame_tree(records: List[AllocRecord],
@@ -530,6 +529,8 @@ does not represent an active configuration check.
 
 ## 7. Tab 3 — Call-Chain Ledger
 
+<img width="2559" height="1198" alt="image" src="https://github.com/user-attachments/assets/81bd59bb-b985-46f1-9481-5a39071f065e" />
+
 **Purpose:** Shows per-thread call-chain memory accounting. For each allocating function,
 it tracks how many bytes were allocated, freed by the same function, and freed by a
 different function (cross-chain free). This identifies ownership transfer patterns and
@@ -554,8 +555,8 @@ original allocating function.
 ## 8. Tab 4 — Thread Profiling and CPU Flamegraph
 
 ### 6.1 Hot Functions
-<img width="735" height="824" alt="image" src="https://github.com/user-attachments/assets/e21af29e-8521-471d-85ff-54346c03c47d" />
 
+<img width="743" height="450" alt="image" src="https://github.com/user-attachments/assets/3c4635bf-b2c7-4cc4-8465-d9559c8bab37" />
 
 **Purpose:** Identify the functions where the CPU spends the most time, based on periodic
 call-stack sampling.
@@ -587,8 +588,8 @@ return Counter(pcs).most_common(top_n)
 ```
 
 ### 6.2 CPU Flamegraph Construction
-<img width="1098" height="719" alt="image" src="https://github.com/user-attachments/assets/2cede17f-1250-4120-b657-d14a3379b1d1" />
 
+<img width="1813" height="1131" alt="image" src="https://github.com/user-attachments/assets/774176c0-c5ef-4b3b-bbc4-40a6d0616a60" />
 
 ```python
 def _build_cpu_flame_tree(td: TraceData, thread_idx_filter: int,
