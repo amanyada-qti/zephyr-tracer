@@ -42,7 +42,8 @@ utilization across the entire Zephyr RTOS trace. It is a full port of the legacy
 └──────────────────────────────────────────────────────┘
 ```
 
-<img width="1916" height="1028" alt="image" src="https://github.com/user-attachments/assets/9cea4226-e90d-4a6e-9d95-f56be2803c1f" />
+<img width="2559" height="1306" alt="image" src="https://github.com/user-attachments/assets/ede3962a-e92f-4c9b-a644-387171eb5a02" />
+
 
 
 **Source file:** `core/presentation/screens/components/memory_dashboard.py`
@@ -177,8 +178,7 @@ Tracks the stack runtime usage for each thread over time. Enables identification
 of threads approaching their allocated stack size, which can cause stack overflow and
 silent memory corruption.
 
-<img width="959" height="316" alt="image" src="https://github.com/user-attachments/assets/643de624-2690-458b-8544-1ae97ba12e1a" />
-
+<img width="1265" height="397" alt="image" src="https://github.com/user-attachments/assets/6fefa5e6-430d-4b01-9042-4c47ae128b74" />
 
 ### 4.2 Data Sources
 
@@ -249,8 +249,7 @@ Limits the chart to the N threads with the highest peak stack usage.
 Tracks the outstanding heap allocation bytes per thread over time. Enables identification
 of threads that are growing their heap footprint without freeing memory (potential leaks).
 
-<img width="928" height="328" alt="image" src="https://github.com/user-attachments/assets/775209e2-03cd-43fa-ae09-2c8d7ea75c40" />
-
+<img width="1262" height="375" alt="image" src="https://github.com/user-attachments/assets/7517231c-9cea-4efb-81df-1877962f58ff" />
 
 ### 4.2 Data Sources
 
@@ -325,8 +324,7 @@ Tracks the Zephyr kernel slab allocator utilization. Slabs are fixed-size memory
 used for kernel objects (semaphores, mutexes, message queues, etc.). Exhaustion causes
 allocation failures.
 
-<img width="956" height="310" alt="image" src="https://github.com/user-attachments/assets/f7464fb8-cf8b-4219-aed7-c6acbb39e6f6" />
-
+<img width="1285" height="430" alt="image" src="https://github.com/user-attachments/assets/7baf0feb-dd8b-43ba-8c04-cc0e9f5d2ca2" />
 
 ### 5.2 Data Sources
 
@@ -379,8 +377,7 @@ This is a display-only constant used for approximate byte conversion in tooltips
 Tracks the combined dynamic memory utilization (Heap + Slab) as a percentage of total
 physical RAM. Provides a single high-level view of overall memory pressure.
 
-<img width="938" height="330" alt="image" src="https://github.com/user-attachments/assets/2ccf2985-7140-478a-a133-a35c9742d550" />
-
+<img width="1272" height="425" alt="image" src="https://github.com/user-attachments/assets/89901db7-85f9-47a4-ae2c-5a093b4be395" />
 
 ### 6.2 Data Sources
 
@@ -446,8 +443,7 @@ into categories (Physical Memory, Heap, Stacks, Memory Slabs, MMU & Paging, Flas
 Trace Quality). Each row shows **Metric | Value | Detail | Status** (✅ / ⚠ / ❌).
 A headline strip above the tree shows the at-a-glance summary.
 
-<img width="707" height="271" alt="image" src="https://github.com/user-attachments/assets/a4880bd5-a254-4998-97bc-4b4e748531fb" />
-
+<img width="2539" height="657" alt="image" src="https://github.com/user-attachments/assets/a1c110cc-7c56-480a-8e45-9106313c9a29" />
 
 ### 7.2 Metrics Displayed
 
