@@ -158,8 +158,7 @@ Y coordinates exist.
 ---
 
 ## 4. CPU Core Lanes
-<img width="1621" height="195" alt="image" src="https://github.com/user-attachments/assets/ebbdb076-8c57-4166-a0cd-8090baf48cf7" />
-
+<img width="1426" height="132" alt="image" src="https://github.com/user-attachments/assets/d4bb576a-84a6-4fed-903a-fddaaf074874" />
 
 ### 4.1 Data Model
 
@@ -276,8 +275,7 @@ in `strategies.py` and stored in `TraceData.n_cpus`. No manual configuration is 
 ---
 
 ## 5. CPU Load Section
-<img width="1624" height="191" alt="image" src="https://github.com/user-attachments/assets/05c023bf-03be-4269-845d-ba3bb8e92f97" />
-
+<img width="1431" height="148" alt="image" src="https://github.com/user-attachments/assets/edddaa51-55ba-406a-9023-1c4d40541d82" />
 
 ### 5.1 Data Source
 
@@ -351,8 +349,7 @@ correct height allocation (`_FREQ_H_SU = 0.7` scene-units). No parsing logic for
 ---
 
 ## 7. Range Selection
-<img width="1622" height="264" alt="image" src="https://github.com/user-attachments/assets/8cdfc780-779e-4410-8e6c-ede36607feda" />
-
+<img width="1428" height="228" alt="image" src="https://github.com/user-attachments/assets/267c95d1-f696-4889-af84-f8c2e346dfac" />
 
 ### 7.1 Selection Model
 
@@ -395,8 +392,6 @@ def _compute_range_summary(t0, t1, td, visible=None) -> List[str]:
 | Heap alloc at t1 | `td.heap_alloc_at_ts(t1)` — most recent `perf_heap_alloc` ≤ t1 |
 | Top 4 threads | Segments overlapping `[t0, t1]`, sorted by execution time |
 
-> *[Screenshot: Range Selection showing the red selection overlay and the Range Summary panel]*
-
 ### 7.4 Visual Constants
 
 ```python
@@ -411,7 +406,7 @@ _PREV_LINE_ALPHA = 80           # preview line alpha
 ---
 
 ## 8. Thread State Timeline
-<img width="1625" height="318" alt="image" src="https://github.com/user-attachments/assets/9a215b5d-a65c-494b-9e66-69ccb5b7f029" />
+<img width="1482" height="481" alt="image" src="https://github.com/user-attachments/assets/2e30e2ad-2b35-4e28-9053-c4d2192ea45e" />
 
 ### 8.1 Layout
 
@@ -570,7 +565,7 @@ CONFIG_ZTRACER_FN_TRACE_APP=y   # Tier 1: instrument one source file
 ## 9. Side Panels
 
 ### 9.1 Thread Legend
-<img width="301" height="491" alt="image" src="https://github.com/user-attachments/assets/30ced25d-e8e8-45b9-a4ad-33a032baf331" />
+<img width="211" height="473" alt="image" src="https://github.com/user-attachments/assets/a90f3c39-7778-49eb-90bf-23e2a5fd2861" />
 
 **Source file:** `core/presentation/screens/components/thread_legend.py`
 
@@ -580,7 +575,7 @@ CONFIG_ZTRACER_FN_TRACE_APP=y   # Tier 1: instrument one source file
 
 
 ### 9.2 Details Panel
-<img width="280" height="589" alt="image" src="https://github.com/user-attachments/assets/2caf4de1-53a3-4ad9-afdf-57e8fb2caebd" />
+<img width="234" height="411" alt="image" src="https://github.com/user-attachments/assets/b7a512d5-450d-4222-863c-7a45c747d00b" />
 
 **Source file:** `core/presentation/screens/components/details_panel.py`
 
@@ -617,7 +612,7 @@ TimelineViewModel.viewport_changed → all _SectionView instances
 ---
 
 ## 10. Event Table
-<img width="1631" height="286" alt="image" src="https://github.com/user-attachments/assets/28edba95-f98e-49d6-a6c5-6ace13bbbb89" />
+<img width="1558" height="400" alt="image" src="https://github.com/user-attachments/assets/764d0a3a-cb98-475d-9a3f-adf37f2e1fce" />
 
 **Source file:** `core/presentation/screens/components/events_grid.py`
 
