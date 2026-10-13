@@ -500,6 +500,17 @@ class _LaneCanvas(QOpenGLWidget):
         sm = vm.sm
         W  = self.width()
 
+        # ── Suppress tooltip in Overview Mode ─────────────────────────────────
+        # In Overview Mode (visible window > 100 ms) the canvas draws only empty
+        # track backgrounds — no state blocks are rendered.  Showing a tooltip
+        # for invisible blocks is confusing and misleading.  Gate the tooltip on
+        # the same LOD condition used by paintGL() so the tooltip is only visible
+        # when the state blocks are actually drawn.
+        if vm.is_overview_lod(W):
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+
         t_start = vm.t_start
         t_end   = vm.t_end
         scale_x = W / max(t_end - t_start, 1e-4)

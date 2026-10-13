@@ -312,6 +312,43 @@ def build_trace_data(path: str, events: dict) -> TraceData:
     for ts, idx, tid_32 in tid_map_events:
         tid_to_idx[tid_32] = idx
 
+    # ── Dynamic fallback: assign indices to threads not covered by perf_tid_map ──
+    # Under CONFIG_TRACING_ASYNC, the probe monitor thread (priority 10) may be
+    # starved by high-priority application threads during short captures (< 30 s),
+    # causing perf_tid_map events to be missing for some or all threads.
+    #
+    # Without this fallback, _build_native_segments() silently discards all
+    # context-switch events for unmapped threads via:
+    #     if raw_tid not in tid_to_idx: continue
+    # making them completely invisible on the CPU Core Lanes and Thread States
+    # panel even though their thread_switched_in/out events are fully present
+    # in trace.txt.
+    #
+    # Fix: assign sequential indices (above the probe-assigned range) to any
+    # raw TID that appears in native context-switch events but has no perf_tid_map
+    # entry.  Resolve the thread name from native scheduler events
+    # (_native_tid_to_name) so the thread label is correct in the UI.
+    #
+    # This guarantees that every thread that ran is always visible, regardless
+    # of whether the probe had time to emit its mapping during a short capture.
+    _native_tid_to_name = events.get('_native_tid_to_name', {})
+    _next_dynamic_idx = (max(tid_to_idx.values(), default=-1) + 1) if tid_to_idx else 0
+
+    _all_native_tids: set = set()
+    for _ts, _raw_tid, _cpu_id in native_in:
+        _all_native_tids.add(_raw_tid)
+    for _ts, _raw_tid, _cpu_id in native_out:
+        _all_native_tids.add(_raw_tid)
+
+    for _raw_tid in sorted(_all_native_tids):   # sorted for deterministic index assignment
+        if _raw_tid not in tid_to_idx:
+            tid_to_idx[_raw_tid] = _next_dynamic_idx
+            # Propagate the native name into trace_names so thread_name_map
+            # resolves the label correctly in the CPU Core Lanes and Thread Legend.
+            if _raw_tid in _native_tid_to_name:
+                trace_names[_next_dynamic_idx] = _native_tid_to_name[_raw_tid]
+            _next_dynamic_idx += 1
+
     native_has_cpu = (
         any(e[2] >= 0 for e in native_in)
         and any(e[2] >= 0 for e in native_out)

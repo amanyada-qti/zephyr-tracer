@@ -317,6 +317,26 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 		(void)cpu_load_metric_get(c);
 	}
 
+	/* ── Emit synthetic 0% load at trace start ───────────────────────────
+	 * Emit a perf_cpu_load event with 0% load immediately after priming
+	 * the delta counter.  This anchors the CPU Load chart at the very
+	 * beginning of the trace (t ≈ 0 s) so the graph spans the full
+	 * capture duration without any gap at the left edge.
+	 *
+	 * Without this, the first real perf_cpu_load event is emitted only
+	 * after the first k_sleep(interval_ms) completes (≥ 1 s), leaving a
+	 * blank region at the start of the chart.  The synthetic 0% event is
+	 * a real CTF event in the trace file — not a visualizer rendering
+	 * trick — so it does not cause bounding-rect misalignment.
+	 *
+	 * Note: cpu_load_metric_get() was already called above to prime the
+	 * delta counter, so calling emit() here is safe.  The 0% value is
+	 * intentional: no measurement has been taken yet.
+	 */
+	for (int c = 0; c < CONFIG_MP_MAX_NUM_CPUS; c++) {
+		emit("perf_cpu_load", (uint32_t)c, 0U);
+	}
+
 	while (module_running) {
 		k_sleep(K_MSEC(CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS));
 
