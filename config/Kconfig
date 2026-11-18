@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Kconfig — zTracer probe module
+
+config ZTRACER_PROBE_MOD_ENABLED
+	bool "Enable zTracer probe"
+	default n
+	depends on TRACING
+	select THREAD_MONITOR
+	select THREAD_NAME
+	select CPU_LOAD_METRIC
+	help
+	  Enables the zTracer passive monitoring probe.
+	  Auto-starts via SYS_INIT; discovers all threads dynamically.
+	  Emits CTF named events prefixed with "perf_".
+
+if ZTRACER_PROBE_MOD_ENABLED
+
+# ── Hidden helper symbols ─────────────────────────────────────────────────────
+
+config ZTRACER_FP_WALK
+	# Frame-pointer walk: ARM32 and ARM64 only.
+	def_bool FRAME_POINTER && (ARM || ARM64)
+
+config ZTRACER_HEAP_PROFILE
+	# Per-thread heap profiling via --wrap=k_malloc/k_free/k_realloc.
+	# Requires frame-pointer walk and a non-zero heap.
+	def_bool ZTRACER_FP_WALK && HEAP_MEM_POOL_SIZE > 0
+
+config ZTRACER_HEAP_LEDGER
+	bool "Enable full heap allocation ledger"
+	depends on ZTRACER_HEAP_PROFILE
+	default n
+	help
+	  Adds sequence numbers and extra events per alloc/free to pair
+	  each free with its matching alloc. Shadow table grows to 3 KB.
+
+config ZTRACER_FN_TRACE_APP
+	bool "Enable function entry/exit tracing for synx"
+	depends on FRAME_POINTER
+	default n
+	help
+	  Applies -finstrument-functions to the synx Zephyr library.
+	  Emits perf_fn_enter / perf_fn_exit CTF events.
+	  Requires synx-driver before zTracer in ZEPHYR_APP_AREA.
+
+config ZTRACER_SHELL
+	# Shell commands: trace_start, trace_stop, trace_status, trace_save.
+	# Requires SHELL and TRACING_BACKEND_RAM.
+	def_bool SHELL && TRACING_BACKEND_RAM
+
+# ── Boot-time capture ─────────────────────────────────────────────────────────
+
+config ZTRACER_BOOT_TIME_ENABLE
+	bool "Start capturing at boot (no trace_start needed)"
+	depends on TRACING_BACKEND_RAM
+	default n
+	help
+	  Skips the boot gate; tracing runs from APPLICATION/0.
+	  Buffer fills in ~2.7 s at full event rate.
+	  trace_start / trace_stop still work normally.
+
+# ── File-system save ──────────────────────────────────────────────────────────
+
+config ZTRACER_SAVE_PATH
+	string "Default path for trace_save"
+	depends on FILE_SYSTEM
+	default "/data:/logs/ztrace.bin"
+	help
+	  File path used by trace_save when no argument is given.
+	  The directory must exist. The file is overwritten if it exists.
+
+# ── Tuning parameters ─────────────────────────────────────────────────────────
+
+config ZTRACER_PROBE_MOD_STACK_SIZE
+	int "Monitor thread stack size (bytes)"
+	default 2048
+	range 1024 4096
+
+config ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO
+	int "CPU load monitor thread priority"
+	default 10
+	range 0 14
+
+config ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS
+	int "CPU load sampling interval (ms)"
+	default 1000
+	range 100 10000
+
+endif # ZTRACER_PROBE_MOD_ENABLED
