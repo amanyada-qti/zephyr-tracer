@@ -64,10 +64,13 @@ config ZTRACER_BOOT_TIME_ENABLE
 config ZTRACER_SAVE_PATH
 	string "Default path for trace_save"
 	depends on FILE_SYSTEM
-	default "/data:/logs/ztrace.bin"
+	default "/data:/ztrace/ztrace.bin"
 	help
 	  File path used by trace_save when no argument is given.
-	  The directory must exist. The file is overwritten if it exists.
+	  trace_save also writes the matching CTF metadata as "metadata" in
+	  the same directory.  If the directory does not exist, trace_save
+	  creates it automatically (one level deep).  The file is
+	  overwritten if it already exists.
 
 # ── Tuning parameters ─────────────────────────────────────────────────────────
 

@@ -6,6 +6,36 @@
 zephyr_library_named(ztracer)
 zephyr_library_sources(ztracer_probe_mod.c)
 
+# ── Embedded CTF metadata blob ──────────────────────────────────────────────
+# Generates ztracer_metadata_blob.h from
+# wasp_proc/zephyr/subsys/tracing/ctf/tsdl/metadata at build time
+# (gen_metadata_blob.py), defining:
+#     static const char         ztracer_metadata_blob[];
+#     static const unsigned int ztracer_metadata_blob_len;
+# ztracer_metadata.h wraps these behind a small accessor API.  trace_save
+# writes this blob to the target filesystem alongside ztrace.bin so the
+# host never needs a checked-out Zephyr tree to locate the metadata when
+# decoding with babeltrace2.
+set(ZTRACER_METADATA_FILE
+    ${ZEPHYR_BASE}/subsys/tracing/ctf/tsdl/metadata)
+set(ZTRACER_METADATA_BLOB_H
+    ${CMAKE_CURRENT_BINARY_DIR}/ztracer_metadata_blob.h)
+
+add_custom_command(
+    OUTPUT  ${ZTRACER_METADATA_BLOB_H}
+    COMMAND ${PYTHON_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/gen_metadata_blob.py
+            ${ZTRACER_METADATA_FILE}
+            ${ZTRACER_METADATA_BLOB_H}
+    DEPENDS ${ZTRACER_METADATA_FILE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/gen_metadata_blob.py
+    COMMENT "zTracer: generating ztracer_metadata_blob.h from TSDL metadata"
+)
+add_custom_target(ztracer_metadata_blob_h DEPENDS ${ZTRACER_METADATA_BLOB_H})
+add_dependencies(ztracer ztracer_metadata_blob_h)
+
+zephyr_library_include_directories(${CMAKE_CURRENT_BINARY_DIR})
+
 # Shell commands (trace_start, trace_stop, trace_status, trace_save)
 if(CONFIG_ZTRACER_SHELL)
     zephyr_library_sources(ztracer_shell_dump.c)

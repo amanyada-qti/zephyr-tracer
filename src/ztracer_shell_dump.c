@@ -19,9 +19,11 @@
 #include <zephyr/kernel.h>
 #include <zephyr/init.h>
 #include <stdlib.h>                 /* strtoul (A12) */
+#include <string.h>                 /* strrchr, strncpy, snprintf helpers */
 #include <tracing_core.h>           /* is_tracing_enabled(), tracing_cmd_handle() */
 #if defined(CONFIG_FILE_SYSTEM)
 #include <zephyr/fs/fs.h>           /* fs_open, fs_write, fs_close */
+#include "ztracer_metadata.h"       /* embedded CTF TSDL metadata blob */
 #endif
 
 /* ── RAM buffer (defined in tracing_backend_ram.c) ──────────────────────── */
@@ -266,19 +268,134 @@ static int cmd_dump_traces(const struct shell *sh, size_t argc, char **argv)
 /*
  * Saves the CTF window [trace_start_offset, fill_level) to a file on the
  * file system.  The file contains the raw CTF binary stream, which is
- * identical to tool/ctf/channel0_0.  Copy it to ctf/channel0_0 on the host
- * and run babeltrace2 directly — no hexdump parsing is needed.
+ * identical to tool/ctf/channel0_0.  trace_save also writes the matching
+ * CTF TSDL metadata (embedded in the firmware image at build time; see
+ * ztracer_metadata.h / gen_metadata_blob.py) into a file named "metadata"
+ * in the same directory, so the retrieved pair can be copied straight
+ * into ctf/ on the host (renaming the binary to channel0_0) with no
+ * dependency on a checked-out Zephyr source tree.
  *
  * Usage:
  *   trace_save                       — saves to CONFIG_ZTRACER_SAVE_PATH
- *   trace_save /data:/logs/my.bin    — saves to the given path
+ *   trace_save /data:/ztrace/my.bin  — saves to the given path
  *
- * The directory component of the path must already exist.
- * The file is overwritten if it already exists.
+ * If the directory component of the path does not exist, it is created
+ * automatically (one level deep — see zt_ensure_dir()).  The file is
+ * overwritten if it already exists.
  *
  * Only compiled when CONFIG_FILE_SYSTEM=y.
  */
 #if defined(CONFIG_FILE_SYSTEM)
+
+#define ZT_METADATA_FILENAME "metadata"
+#define ZT_PATH_MAX 128
+
+/*
+ * Builds <dir-of-trace_path>/metadata into out[].  trace_path's directory
+ * component (up to and including the final '/') is preserved; the
+ * filename itself is replaced with ZT_METADATA_FILENAME.  If trace_path
+ * has no '/', the metadata file is written with no directory prefix.
+ *
+ * Returns 0 on success, -ENAMETOOLONG if out[] is too small.
+ */
+static int zt_build_metadata_path(const char *trace_path, char *out, size_t out_size)
+{
+	const char *last_slash = strrchr(trace_path, '/');
+	size_t dir_len = (last_slash != NULL)
+			 ? (size_t)(last_slash - trace_path) + 1U
+			 : 0U;
+
+	if (dir_len + sizeof(ZT_METADATA_FILENAME) > out_size) {
+		return -ENAMETOOLONG;
+	}
+
+	if (dir_len > 0U) {
+		memcpy(out, trace_path, dir_len);
+	}
+	memcpy(out + dir_len, ZT_METADATA_FILENAME, sizeof(ZT_METADATA_FILENAME));
+	return 0;
+}
+
+/*
+ * Ensures the directory component of `path` exists, creating it with
+ * fs_mkdir() if necessary.  Only the immediate parent directory is
+ * created (one level); this matches CONFIG_ZTRACER_SAVE_PATH's default
+ * of "/data:/ztrace/ztrace.bin", where "/data:" is already a mounted
+ * disk and only the "ztrace" directory under it may need creating.
+ *
+ * If `path` has no '/' (no directory component), this is a no-op.
+ * -EEXIST from fs_mkdir() is treated as success.
+ *
+ * Returns 0 on success (including "already exists"), negative errno
+ * otherwise.
+ */
+static int zt_ensure_dir(const char *path)
+{
+	const char *last_slash = strrchr(path, '/');
+
+	if (last_slash == NULL) {
+		return 0;
+	}
+
+	size_t dir_len = (size_t)(last_slash - path);
+	char   dir[ZT_PATH_MAX];
+
+	if (dir_len == 0U || dir_len >= sizeof(dir)) {
+		return -ENAMETOOLONG;
+	}
+
+	memcpy(dir, path, dir_len);
+	dir[dir_len] = '\0';
+
+	int rc = fs_mkdir(dir);
+
+	if (rc == -EEXIST) {
+		rc = 0;
+	}
+
+	return rc;
+}
+
+/*
+ * Writes the embedded CTF TSDL metadata blob to the given path.
+ * Returns 0 on success, negative errno on failure.
+ */
+static int zt_write_metadata(const struct shell *sh, const char *path)
+{
+	struct fs_file_t f;
+
+	fs_file_t_init(&f);
+
+	int rc = fs_open(&f, path, FS_O_CREATE | FS_O_WRITE | FS_O_TRUNC);
+
+	if (rc < 0) {
+		shell_error(sh, "trace_save: metadata fs_open(%s) failed: %d", path, rc);
+		return rc;
+	}
+
+	const char *data   = ztracer_metadata_data();
+	uint32_t    size    = ztracer_metadata_size();
+	uint32_t    written = 0U;
+
+	while (written < size) {
+		ssize_t w = fs_write(&f, data + written, size - written);
+
+		if (w < 0) {
+			shell_error(sh,
+				"trace_save: metadata fs_write failed at offset %u: %d",
+				written, (int)w);
+			(void)fs_close(&f);
+			return (int)w;
+		}
+		written += (uint32_t)w;
+	}
+
+	(void)fs_close(&f);
+
+	shell_print(sh, "trace_save: saved metadata (%u bytes) to %s", written, path);
+	return 0;
+}
+
 static int cmd_trace_save(const struct shell *sh, size_t argc, char **argv)
 {
 	if (is_tracing_enabled()) {
@@ -297,6 +414,14 @@ static int cmd_trace_save(const struct shell *sh, size_t argc, char **argv)
 
 	const char *path = (argc >= 2) ? argv[1] : CONFIG_ZTRACER_SAVE_PATH;
 	uint32_t length  = end - start;
+
+	int dir_rc = zt_ensure_dir(path);
+
+	if (dir_rc < 0) {
+		shell_error(sh, "trace_save: could not create directory for %s: %d",
+			path, dir_rc);
+		return dir_rc;
+	}
 
 	shell_print(sh, "trace_save: writing %u bytes to %s ...", length, path);
 
@@ -336,9 +461,26 @@ static int cmd_trace_save(const struct shell *sh, size_t argc, char **argv)
 	uint32_t elapsed_ms = (uint32_t)(k_uptime_get() - t0);
 
 	shell_print(sh,
-		"trace_save: saved %u bytes to %s in %u ms\n"
-		"  On the host: copy to ctf/channel0_0, then run: babeltrace2 ctf/",
+		"trace_save: saved %u bytes to %s in %u ms",
 		written, path, elapsed_ms);
+
+	/* Write the matching CTF metadata alongside ztrace.bin.  Non-fatal:
+	 * if this fails, the trace data itself is already safely on disk,
+	 * so report the error but still return success for the capture. */
+	char metadata_path[ZT_PATH_MAX];
+	int  meta_rc = zt_build_metadata_path(path, metadata_path, sizeof(metadata_path));
+
+	if (meta_rc < 0) {
+		shell_error(sh,
+			"trace_save: path too long to derive metadata path (%d); "
+			"skipping metadata write", meta_rc);
+	} else {
+		(void)zt_write_metadata(sh, metadata_path);
+	}
+
+	shell_print(sh,
+		"  On the host: copy both files into ctf/ (rename the trace to "
+		"channel0_0), then run: babeltrace2 ctf/");
 
 	return 0;
 }
