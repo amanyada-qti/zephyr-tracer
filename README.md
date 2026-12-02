@@ -1,6 +1,6 @@
 # zTracer probe (WASP component)
 
-Target-side probe of [zTracer](https://github.com/qualcomm-zephyr/zTracer).
+Target-side probe of [zTracer](https://github.com/qualcomm-zephyr/zephyr-tracer).
 Records Zephyr RTOS thread, ISR and scheduling events in CTF format into a
 RAM buffer, exposed through shell commands for capture.
 
@@ -108,7 +108,7 @@ Expected output:
 trace_save: writing 524258 bytes to /data:/ztrace/ztrace.bin ...
 trace_save: saved 524258 bytes to /data:/ztrace/ztrace.bin in 312 ms
 trace_save: saved metadata (41234 bytes) to /data:/ztrace/metadata
-  On the host: copy both files into ctf/ (rename the trace to channel0_0), then run: babeltrace2 ctf/
+Pull the ztrace/ from filesystem to host.
 ```
 
 If the target directory does not exist, `trace_save` creates it automatically.
@@ -166,6 +166,37 @@ adb pull /data:/ztrace/metadata
 ```
 Place both retrieved files into a local `ztrace/` folder on the host before
 proceeding to decoding/visualisation below.
+
+## Decode and visualise the trace (ztracer_viewer)
+
+Download the prebuilt `ztracer_viewer` executable for your OS from
+`\\hu-amanyada-hyd\workspace\amanyada\cacao_common_share\executable`
+(contains both `linux/` and `windows/` folders):
+- Linux: `executable/linux/ztracer_viewer`
+- Windows: `executable/windows/ztracer_viewer.exe`
+
+No clone, no Python, no virtual environment, and no `babeltrace2` is needed
+to run it — decoding (CTF TSDL → events) is pure Python, built into the
+executable, and works identically on Windows and Linux. Point it directly
+at the `ztrace/` folder you retrieved above (containing `ztrace.bin` +
+`metadata`); it decodes and opens the viewer in one step:
+
+```bash
+# Linux
+./ztracer_viewer ztrace/
+```
+
+```powershell
+# Windows
+.\ztracer_viewer.exe ztrace/
+```
+
+Copy `zephyr.elf` into the same `ztrace/` folder (optional, for call-stack
+symbolication) and it is picked up automatically — e.g. copy it from the
+build output, `wasp_proc/zephyr/build/apss_img/armv8/<variant>/zephyr/zephyr.elf`.
+Re-running `ztracer_viewer ztrace/` is fast on subsequent launches: the
+decoded `trace.txt` is cached in `ztrace/` and only re-decoded if
+`ztrace.bin` changes.
 
 ## Supported targets
 
