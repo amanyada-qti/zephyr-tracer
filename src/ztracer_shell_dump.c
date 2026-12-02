@@ -478,9 +478,7 @@ static int cmd_trace_save(const struct shell *sh, size_t argc, char **argv)
 		(void)zt_write_metadata(sh, metadata_path);
 	}
 
-	shell_print(sh,
-		"  On the host: copy both files into ctf/ (rename the trace to "
-		"channel0_0), then run: babeltrace2 ctf/");
+	shell_print(sh, "Pull the ztrace/ from filesystem to host.");
 
 	return 0;
 }
