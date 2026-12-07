@@ -26,6 +26,14 @@ sudo apt install babeltrace2
 
 ```bash
 cd zTracer
+
+# Primary: point at a ztrace/ folder (ztrace.bin + metadata, from trace_save).
+# Decoding is pure Python (no babeltrace2 needed) and runs automatically;
+# the decoded trace.txt is cached in ztrace/ and reused on later launches.
+# Any *.elf in the same folder is auto-detected for symbolication.
+python ztracer_visualizer/post_process/main.py ztrace/
+
+# Legacy: an already babeltrace2-decoded trace.txt, or scripted use.
 python ztracer_visualizer/post_process/main.py trace.txt
 python ztracer_visualizer/post_process/main.py --file trace.txt --elf build/zephyr/zephyr.elf
 ```
