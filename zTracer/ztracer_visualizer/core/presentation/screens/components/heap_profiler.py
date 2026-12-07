@@ -29,6 +29,8 @@ import os
 from typing import Optional, List, Dict
 from collections import defaultdict
 
+from core.infrastructure.subprocess_env import subprocess_env
+
 from PySide6.QtCore    import Qt, QAbstractTableModel, QAbstractItemModel, QModelIndex, QSortFilterProxyModel, Signal
 from PySide6.QtGui     import QColor, QFont, QBrush, QPainter, QPen, QFontMetrics
 from PySide6.QtWidgets import (
@@ -91,6 +93,14 @@ class _ElfResolver:
         self.last_error: str = ''          # last validation/resolution error
         self.resolved_count: int = 0       # PCs resolved to a real symbol
         self.total_count: int = 0          # total PCs attempted
+        # While True, resolve() never spawns addr2line itself — it returns
+        # a raw hex placeholder for any cache miss instead of blocking the
+        # UI thread.  Views that called resolve() while deferred is active
+        # are always rebuilt again once the background SymbolResolverWorker
+        # populates the cache (see _on_symbols_resolved), so no symbol is
+        # permanently lost — it just resolves one frame later, on the next
+        # repaint, instead of synchronously here.
+        self.deferred: bool = False
 
     def set_elf(self, path: str) -> None:
         self._elf         = path
@@ -127,7 +137,8 @@ class _ElfResolver:
             subprocess.check_output(
                 ['addr2line', '--version'],
                 stderr=subprocess.STDOUT, timeout=3,
-                encoding='utf-8', errors='replace')
+                encoding='utf-8', errors='replace',
+                env=subprocess_env())
         except FileNotFoundError:
             return ('addr2line not found on PATH.  '
                     'Install binutils: sudo apt install binutils')
@@ -150,12 +161,20 @@ class _ElfResolver:
             result = f'0x{pc:08x}'
             self._cache[pc] = result
             return result
+        if self.deferred:
+            # Do NOT spawn addr2line on the caller's thread (typically the
+            # UI thread) while the background SymbolResolverWorker is still
+            # running — each call costs ~1s (DWARF re-parse) and would
+            # freeze the UI.  Return a placeholder; do not cache it, so a
+            # later non-deferred call for the same PC still resolves it.
+            return f'0x{pc:08x}'
         self.total_count += 1
         try:
             out = subprocess.check_output(
                 ['addr2line', '-e', self._elf, '-f', '-C', '-i', f'0x{pc:08x}'],
                 stderr=subprocess.PIPE, timeout=5,
-                encoding='utf-8', errors='replace'
+                encoding='utf-8', errors='replace',
+                env=subprocess_env(),
             )
             lines = out.strip().splitlines()
             pairs = []
@@ -1828,10 +1847,21 @@ class HeapProfilerPanel(QWidget):
         """Two-stage load: build records synchronously, then resolve symbols async.
 
         In live mode only Tab 1 widgets exist; Tab 2/Tab 3 builders are skipped.
+
+        IMPORTANT: resolver.deferred is set True BEFORE any of the
+        synchronous builders run (_build_leak_report, _build_thread_profiling
+        -> _refresh_hot_functions), because those also call
+        resolver.resolve() directly and would otherwise each individually
+        block the UI thread for ~1s per cache-miss PC -- this was the real
+        remaining cause of the long Heap Profiler open time even after the
+        worker's own Pass-2 was batched.  All of these views are rebuilt
+        again in _on_symbols_resolved() once the worker's cache is ready, so
+        nothing resolved here is lost -- it is simply deferred one frame.
         """
         if self._is_loaded or self._trace_data is None:
             return
         self._is_loaded = True
+        self._resolver.deferred = True
         self._build_records()
         self._update_stats()
         self._build_leak_report()
@@ -1843,6 +1873,8 @@ class HeapProfilerPanel(QWidget):
         if all_pcs:
             self._launch_symbol_worker(all_pcs)
         else:
+            # No PCs to resolve -- no worker will run to clear the flag.
+            self._resolver.deferred = False
             if self._mode == 'post_process':
                 self._build_flamegraph()
                 self._build_cpu_flamegraph()
@@ -1866,12 +1898,24 @@ class HeapProfilerPanel(QWidget):
         return list(pcs)
 
     def _launch_symbol_worker(self, pcs: List[int]) -> None:
-        """Start background SymbolResolverWorker."""
+        """Start background SymbolResolverWorker.
+
+        Sets resolver.deferred = True for the duration of the worker run so
+        that any synchronous view-building code that still calls
+        resolver.resolve() directly (e.g. table "Frame 0" column, leak
+        report, call-stack panel) does NOT spawn its own addr2line process
+        on the caller's thread — each such call costs ~1s (DWARF re-parse)
+        and would freeze the UI exactly as long as the number of distinct
+        cache-miss PCs it happens to touch.  Those views are rebuilt again
+        in _on_symbols_resolved() once the batch cache is populated, so no
+        symbol is lost — it just resolves one frame later than before.
+        """
         if self._symbol_worker and self._symbol_worker.isRunning():
             self._symbol_worker.quit()
             self._symbol_worker.wait(2000)
 
         elf = self._resolver.elf_path
+        self._resolver.deferred = True
         self._symbol_worker = SymbolResolverWorker(elf, pcs, parent=self)
         self._symbol_worker.progress.connect(self._on_symbol_progress)
         self._symbol_worker.finished.connect(self._on_symbols_resolved)
@@ -1888,6 +1932,7 @@ class HeapProfilerPanel(QWidget):
         """Called when SymbolResolverWorker finishes."""
         if self._symbol_worker is None:
             return
+        self._resolver.deferred = False
         cache: Dict[int, str] = self._symbol_worker.get_result()
         self._resolver.populate_cache(cache)
         self._hier_cache = {}   # invalidate: symbol names changed

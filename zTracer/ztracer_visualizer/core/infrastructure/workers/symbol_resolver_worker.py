@@ -4,19 +4,41 @@
 @file symbol_resolver_worker.py
 @brief Background QThread for batch ELF symbol resolution.
 
-Resolves all unique PC addresses in a single addr2line subprocess call,
+Resolves all unique PC addresses in a single addr2line pass per chunk,
 eliminating the per-address subprocess overhead that causes UI freezes.
 
-Performance improvement:
-  Before: 17,000+ subprocess calls for a typical 3,390-allocation trace
-  After:  ceil(unique_pcs / 500) calls — typically 1-7 calls total
+Performance history:
+  v1 (legacy, pre-worker): one addr2line -i subprocess call PER PC.
+      17,000+ calls for a typical 3,390-allocation trace.
+  v2 (two-pass batch): Pass 1 batched addr2line WITHOUT -i (ceil(N/500)
+      calls), then Pass 2 re-resolved every Zephyr kernel-namespace PC
+      (k_*/z_*/arch_*) INDIVIDUALLY with -i to correct inlining. Pass 2
+      could still spawn hundreds-to-thousands of calls on a kernel-heavy
+      trace, each one re-parsing the ELF's DWARF info from scratch.
+  v3 (this version): a SINGLE batched addr2line call per chunk, always
+      WITH -i (-a to disambiguate variable-length per-address output).
+      This resolves every PC — including inline-corrected kernel frames —
+      in ceil(N/500) calls total, with no separate individual-call pass.
+
+Investigation note (devcompute, Dec 2026): addr2line was measured at
+~0.93s/call identically whether invoked from a PyInstaller-frozen
+executable or a plain venv process, against the same 121MB zephyr.elf.
+The per-call cost is addr2line re-parsing the ELF's DWARF debug info from
+scratch on every invocation — NOT an environment/LD_LIBRARY_PATH issue.
+Batching to ceil(N/500) calls (this version) is therefore the fix that
+matters; it applies equally to frozen and non-frozen runs.
 
 Design:
   - Processes addresses in chunks of 500 to avoid OS arg-list limits.
-  - Uses addr2line WITHOUT -i for deterministic 2-lines-per-address output.
-    (Individual call-stack display still uses -i via _ElfResolver.resolve().)
+  - Single pass per chunk: addr2line -a -f -C -i <addrs...>.  -a prints
+    the queried address before each address's (possibly multi-frame)
+    inline block, which makes splitting the variable-length -i output
+    per-address unambiguous.
+  - For each PC: the OUTERMOST frame is the real (non-inlined) function;
+    if more than one frame was returned, the INNERMOST frame is appended
+    as "[via inner]", matching the previous Pass-2 formatting exactly.
   - Emits progress(done, total) for UI progress feedback.
-  - Emits finished(Dict[int, str]) with the complete resolved symbol cache.
+  - Emits finished() — result retrieved via get_result().
   - Thread-safe: no shared mutable state with the main thread.
 """
 
@@ -25,9 +47,11 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from PySide6.QtCore import QThread, Signal
+
+from core.infrastructure.subprocess_env import subprocess_env
 
 log = logging.getLogger(__name__)
 
@@ -48,17 +72,6 @@ class SymbolResolverWorker(QThread):
     the PySide6 QVariantMap serialization error that occurs when a
     Dict[int, str] is emitted through Signal(dict) across a thread
     boundary (_pythonToCppCopy: Cannot copy-convert ... (dict) to C++).
-
-    Symbol resolution strategy (two-pass):
-      Pass 1 — Batch without -i: fast, deterministic 2-lines-per-address
-               output.  Resolves the majority of PCs in ceil(N/500) calls.
-      Pass 2 — Individual with -i: re-resolves any PC whose batch result
-               is a Zephyr kernel-namespace function (k_*, z_*, arch_*).
-               addr2line without -i reports the innermost *inlined* function
-               (e.g. k_current_get) instead of the real outer function
-               (e.g. z_thread_entry).  The -i pass corrects this so the
-               flamegraph shows application-level call paths, matching the
-               legacy ztracer_visualizer behaviour.
     """
 
     progress = Signal(int, int)   # (done, total)
@@ -107,118 +120,86 @@ class SymbolResolverWorker(QThread):
             done += len(chunk)
             self.progress.emit(done, total)
 
-        # Pass 2: re-resolve kernel-namespace PCs with -i (inline expansion).
-        # addr2line without -i reports the innermost inlined function name
-        # (e.g. k_current_get) instead of the real outer function
-        # (e.g. z_thread_entry).  Re-resolving with -i corrects this so the
-        # flamegraph shows application-level call paths, matching the legacy
-        # ztracer_visualizer behaviour.
-        inline_pcs = [pc for pc, sym in result.items()
-                      if self._is_likely_inlined(sym)]
-        if inline_pcs:
-            log.debug('Re-resolving %d likely-inlined PCs with -i flag',
-                      len(inline_pcs))
-            for pc in inline_pcs:
-                corrected = self._resolve_single_with_inline(pc)
-                if corrected is not None:
-                    result[pc] = corrected
-
         self._result = result
         self.finished.emit()
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
     @staticmethod
-    def _is_likely_inlined(sym: str) -> bool:
-        """
-        Return True if *sym* looks like a Zephyr kernel inline function.
+    def _format_pairs(pairs: List[tuple]) -> str:
+        """Format parsed (func, loc) pairs exactly like the legacy
+        Pass-2 / _ElfResolver.resolve() single-PC -i output.
 
-        addr2line without -i reports the innermost inlined function name.
-        Zephyr kernel inline functions live in the k_*, z_*, and arch_*
-        namespaces.  These PCs need to be re-resolved with -i to obtain the
-        real outer (non-inlined) function name.
+        pairs is innermost-first, outermost-last (addr2line -i order).
+        The OUTERMOST frame is the real function; if there is more than
+        one frame, the INNERMOST is appended as "[via inner]".
         """
-        func = sym.split('(')[0].strip().split()[0]
-        return (
-            func.startswith('k_') or
-            func.startswith('z_') or
-            func.startswith('arch_')
-        )
-
-    def _resolve_single_with_inline(self, pc: int) -> Optional[str]:
-        """
-        Resolve a single PC with full inline expansion (-i flag).
-
-        Returns the outermost (real) function name in the same format as
-        _ElfResolver.resolve(), or None if resolution fails / produces no
-        useful result.
-        """
-        try:
-            out = subprocess.check_output(
-                ['addr2line', '-e', self._elf, '-f', '-C', '-i',
-                 f'0x{pc:08x}'],
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                encoding='utf-8',
-                errors='replace',
-            ).strip()
-            lines = out.splitlines()
-            # Parse pairs: (func_name, file:line) — innermost first, outermost last
-            pairs = []
-            for i in range(0, len(lines) - 1, 2):
-                fn  = lines[i].strip()
-                loc = lines[i + 1].strip() if i + 1 < len(lines) else ''
-                if loc in ('??:0', '??:?', ''):
-                    loc = ''
-                if fn not in ('??', ''):
-                    pairs.append((fn, loc))
-            if not pairs:
-                return None
-            # Use the OUTERMOST (last) function — the real non-inlined function
-            outer_func, outer_loc = pairs[-1]
-            if outer_func in ('??', ''):
-                return None
-            if len(pairs) > 1:
-                inner_func = pairs[0][0]
-                if outer_loc:
-                    return f'{outer_func}  ({outer_loc})  [via {inner_func}]'
-                return f'{outer_func}  [via {inner_func}]'
-            return f'{outer_func}  ({outer_loc})' if outer_loc else outer_func
-        except Exception as exc:
-            log.debug('addr2line -i failed for 0x%08x: %s', pc, exc)
-            return None
+        if not pairs:
+            return ''
+        outer_func, outer_loc = pairs[-1]
+        if outer_func in ('??', ''):
+            return ''
+        if len(pairs) > 1:
+            inner_func = pairs[0][0]
+            if outer_loc:
+                return f'{outer_func}  ({outer_loc})  [via {inner_func}]'
+            return f'{outer_func}  [via {inner_func}]'
+        return f'{outer_func}  ({outer_loc})' if outer_loc else outer_func
 
     def _resolve_chunk(self, chunk: List[int], result: Dict[int, str]) -> None:
         """
-        Resolve one chunk of addresses via a single addr2line call.
+        Resolve one chunk of addresses via a SINGLE addr2line -i call.
 
-        addr2line WITHOUT -i produces exactly 2 output lines per address:
-          Line 2j+0: function name (or '??')
-          Line 2j+1: source location (or '??:0')
-
-        This deterministic layout makes batch parsing straightforward.
+        addr2line -a -f -C -i emits, for each queried address in order:
+          <queried address>          (because of -a)
+          <frame0 func>               (innermost; repeats for each inline level)
+          <frame0 file:line>
+          [<frame1 func>
+           <frame1 file:line>]
+          ...
+        The next block begins with the next queried address line, which
+        is always of the form "0x...." on its own — this is how we split
+        the otherwise variable-length per-address output deterministically.
         """
         addrs = [f'0x{pc:08x}' for pc in chunk]
+        addr_set = set(addrs)
         try:
             out = subprocess.check_output(
-                ['addr2line', '-e', self._elf, '-f', '-C'] + addrs,
+                ['addr2line', '-e', self._elf, '-a', '-f', '-C', '-i'] + addrs,
                 stderr=subprocess.DEVNULL,
                 timeout=60,
                 encoding='utf-8',
                 errors='replace',
+                env=subprocess_env(),
             )
             lines = out.splitlines()
-            for j, pc in enumerate(chunk):
-                fn_idx  = j * 2
-                loc_idx = j * 2 + 1
-                fn  = lines[fn_idx].strip()  if fn_idx  < len(lines) else '??'
-                loc = lines[loc_idx].strip() if loc_idx < len(lines) else '??:0'
-                if fn in ('??', ''):
-                    result[pc] = f'0x{pc:08x}'
-                elif loc and loc not in ('??:0', '??:?'):
-                    result[pc] = f'{fn}  ({loc})'
+
+            # Split into per-address blocks using the "-a" address markers.
+            blocks: List[List[str]] = []
+            cur: List[str] = []
+            for line in lines:
+                stripped = line.strip()
+                if stripped in addr_set:
+                    if cur:
+                        blocks.append(cur)
+                    cur = []
                 else:
-                    result[pc] = fn
+                    cur.append(stripped)
+            if cur:
+                blocks.append(cur)
+
+            for j, pc in enumerate(chunk):
+                block = blocks[j] if j < len(blocks) else []
+                pairs = []
+                for k in range(0, len(block) - 1, 2):
+                    fn  = block[k]
+                    loc = block[k + 1] if k + 1 < len(block) else ''
+                    if loc in ('??:0', '??:?', ''):
+                        loc = ''
+                    if fn not in ('??', ''):
+                        pairs.append((fn, loc))
+                formatted = self._format_pairs(pairs)
+                result[pc] = formatted if formatted else f'0x{pc:08x}'
 
         except FileNotFoundError:
             log.warning('addr2line not found on PATH — returning raw addresses.')

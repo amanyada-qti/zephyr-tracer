@@ -25,6 +25,8 @@ import subprocess
 from functools import lru_cache
 from typing import Dict, List, Optional
 
+from core.infrastructure.subprocess_env import subprocess_env
+
 log = logging.getLogger(__name__)
 
 # ── pyelftools availability check ────────────────────────────────────────────
@@ -165,6 +167,7 @@ class ElfSymbolResolver:
                 timeout=5,
                 encoding='utf-8',
                 errors='replace',
+                env=subprocess_env(),
             ).strip()
 
             lines = out.splitlines()
