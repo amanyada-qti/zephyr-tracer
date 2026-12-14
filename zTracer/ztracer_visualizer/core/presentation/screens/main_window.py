@@ -89,10 +89,16 @@ class MainWindow(QMainWindow):
         self._layout_vm      = LayoutViewModel(self._layout_manager, self._layout_store, self)
         self._timeline_vm    = TimelineViewModel(self)
 
-        # Thread State ViewModels — initialized here so TimelineCanvas can
-        # receive them at construction time and nest the ThreadStateCanvas section.
-        self._thread_state_sm = ThreadStateMachine()
-        self._thread_state_vm = ThreadStateViewModel(self._thread_state_sm, self)
+        # Thread State ViewModels — post-process mode only.  The Thread State
+        # Timeline (per-thread RUNNING/READY/BLOCKED lanes) is a post-process
+        # exclusive feature (see docs/02-system-architecture.md §2.7.3); in
+        # live mode TimelineCanvas is built without a Thread State section at
+        # all (ts_vm=None, ts_sm=None below), so no SM/VM is needed.
+        self._thread_state_sm: Optional[ThreadStateMachine]   = None
+        self._thread_state_vm: Optional[ThreadStateViewModel] = None
+        if self._mode == 'post_process':
+            self._thread_state_sm = ThreadStateMachine()
+            self._thread_state_vm = ThreadStateViewModel(self._thread_state_sm, self)
         self._thread_state_worker: Optional[ThreadStateWorker] = None
 
         self._trace_data:    Optional[TraceData]      = None
@@ -109,6 +115,8 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(MAIN_WINDOW_QSS)
 
         # ── Build panels ──────────────────────────────────────────────────────
+        # Thread State Timeline nested section is omitted entirely in live
+        # mode by passing ts_vm=None, ts_sm=None (TimelineCanvas handles this).
         self._timeline  = TimelineCanvas(
             self._timeline_vm, self._thread_state_vm, self._thread_state_sm,
             mode=self._mode, parent=self)
@@ -125,16 +133,22 @@ class MainWindow(QMainWindow):
         self._memory.setWindowTitle('Memory Dashboard')
         self._memory.resize(1200, 700)
 
-        self._heap      = HeapProfilerPanel(mode=self._mode)
-        self._heap.setWindowTitle('Heap Profiler')
-        self._heap.resize(1200, 700)
-        # Sync ELF path from Heap Profiler to CPU Dashboard resolver.
-        # When the user loads an ELF in the Heap Profiler and clicks
-        # "Resolve Symbols", the elf_resolved signal fires and we update
-        # self._resolver so the Thread State Canvas call timeline tooltip
-        # can resolve function names without requiring a separate
-        # File → Set ELF path… step in the main window.
-        self._heap.elf_resolved.connect(self._on_heap_elf_resolved)
+        # Heap Profiler — post-process only.  It depends on call-stack and
+        # per-thread heap-peak data that the live CtfStreamListener does not
+        # (and cannot incrementally) reconstruct, so the whole window is
+        # omitted in live mode (see docs/02-system-architecture.md §2.7.3).
+        self._heap: Optional[HeapProfilerPanel] = None
+        if self._mode == 'post_process':
+            self._heap = HeapProfilerPanel(mode=self._mode)
+            self._heap.setWindowTitle('Heap Profiler')
+            self._heap.resize(1200, 700)
+            # Sync ELF path from Heap Profiler to CPU Dashboard resolver.
+            # When the user loads an ELF in the Heap Profiler and clicks
+            # "Resolve Symbols", the elf_resolved signal fires and we update
+            # self._resolver so the Thread State Canvas call timeline tooltip
+            # can resolve function names without requiring a separate
+            # File → Set ELF path… step in the main window.
+            self._heap.elf_resolved.connect(self._on_heap_elf_resolved)
 
         # ── Global dashboard scroll container ─────────────────────────────────
         # Wraps TimelineCanvas + EventsGrid in one vertically scrollable area
@@ -180,7 +194,7 @@ class MainWindow(QMainWindow):
 
         # ── Status bar ────────────────────────────────────────────────────────
         self._status_file = QLabel(
-            'Open a babeltrace2-decoded trace file  (File → Open  or  Ctrl+O)')
+            'Open a ztrace/ folder or decoded trace file  (File → Open  or  Ctrl+O)')
         self._status_info = QLabel('')
         self._status_zoom = QLabel('')
         sb = self.statusBar()
@@ -195,10 +209,6 @@ class MainWindow(QMainWindow):
 
         # ── Signal connections ────────────────────────────────────────────────
         self._timeline.x_range_changed.connect(self._on_viewport_changed)
-        # Disable Follow-Live when user manually interacts with the timeline
-        self._timeline.x_range_changed.connect(
-            lambda *_: self._timeline_vm.on_user_interaction()
-            if self._mode == 'live' else None)
 
         # ── Restore layout ────────────────────────────────────────────────────
         self._layout_vm.restore_on_startup()
@@ -247,7 +257,7 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
 
         act_flags = QAction('🚩 Clear All &Flags', self)
-        act_flags.setShortcut('Ctrl+Shift+F')
+        act_flags.setShortcut('Ctrl+Shift+C')
         act_flags.triggered.connect(self._timeline.clear_flags)
         view_menu.addAction(act_flags)
         view_menu.addSeparator()
@@ -260,13 +270,15 @@ class MainWindow(QMainWindow):
         act_mem.triggered.connect(self._show_memory)
         view_menu.addAction(act_mem)
 
-        act_heap = QAction('&Heap Profiler', self)
-        act_heap.setShortcut('Ctrl+H')
-        act_heap.setToolTip(
-            'Open Heap Profiler window — allocation-site call stack analysis.\n'
-            'Requires CONFIG_FRAME_POINTER=y in build.')
-        act_heap.triggered.connect(self._show_heap_profiler)
-        view_menu.addAction(act_heap)
+        # Heap Profiler menu action — post-process only (see docs §2.7.3)
+        if self._mode == 'post_process':
+            act_heap = QAction('&Heap Profiler', self)
+            act_heap.setShortcut('Ctrl+H')
+            act_heap.setToolTip(
+                'Open Heap Profiler window — allocation-site call stack analysis.\n'
+                'Requires CONFIG_FRAME_POINTER=y in build.')
+            act_heap.triggered.connect(self._show_heap_profiler)
+            view_menu.addAction(act_heap)
         view_menu.addSeparator()
 
         act_reset = QAction('&Reset Layout', self)
@@ -367,7 +379,7 @@ class MainWindow(QMainWindow):
 
     def open_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, 'Open babeltrace2-decoded trace file',
+            self, 'Open decoded trace file',
             str(Path.cwd()), 'Text files (*.txt);;All files (*.*)')
         if path:
             self.load_file(path)
@@ -402,23 +414,25 @@ class MainWindow(QMainWindow):
 
         # Modeless windows receive trace reference (lazy-loaded on show)
         self._memory.load_trace(trace_data)
-        self._heap.load_trace(trace_data)
+        if self._heap is not None:
+            self._heap.load_trace(trace_data)
 
-        # ── Launch asynchronous Thread-State Worker ───────────────────────────
+        # ── Launch asynchronous Thread-State Worker (post-process only) ───────
         # Parses thread_sched_ready / thread_switched_in / thread_switched_out
         # on a dedicated QThread so the main Qt event loop is never blocked.
         # The worker pre-computes the Top-10 ranking before emitting finished().
-        self._thread_state_sm = ThreadStateMachine()   # fresh SM for this trace
-        self._thread_state_vm._sm = self._thread_state_sm  # rebind VM to new SM
-        self._thread_state_worker = ThreadStateWorker(
-            trace_data.path, self._thread_state_sm, self)
+        if self._thread_state_vm is not None:
+            self._thread_state_sm = ThreadStateMachine()   # fresh SM for this trace
+            self._thread_state_vm._sm = self._thread_state_sm  # rebind VM to new SM
+            self._thread_state_worker = ThreadStateWorker(
+                trace_data.path, self._thread_state_sm, self)
 
-        def _on_ts_finished(ranked_threads: list) -> None:
-            self._thread_state_vm.initialize_slots(ranked_threads)
-            self._timeline.load_thread_state_complete()
+            def _on_ts_finished(ranked_threads: list) -> None:
+                self._thread_state_vm.initialize_slots(ranked_threads)
+                self._timeline.load_thread_state_complete()
 
-        self._thread_state_worker.finished.connect(_on_ts_finished)
-        self._thread_state_worker.start()
+            self._thread_state_worker.finished.connect(_on_ts_finished)
+            self._thread_state_worker.start()
 
         # Pass TraceData to the thread state canvas so it can build the
         # per-thread callstack sample index for RUNNING function attribution.
@@ -477,7 +491,8 @@ class MainWindow(QMainWindow):
         if self._events is not None:
             self._events.load_trace(trace_data)
         self._memory.load_trace(trace_data)
-        self._heap.load_trace(trace_data)
+        if self._heap is not None:
+            self._heap.load_trace(trace_data)
 
         # Enable Follow-Live by default when the first batch arrives in live mode
         if self._mode == 'live':
@@ -509,20 +524,35 @@ class MainWindow(QMainWindow):
 
         # Update ViewModel without resetting viewport; advances Follow-Live
         self._timeline_vm.update_live_trace(trace_data)
-        # Redraw the canvas with the new segment data
-        self._timeline.load_trace(trace_data)
+        # Redraw without resetting zoom/scroll; load_trace() would reset it.
+        self._timeline.update_live_trace(trace_data)
 
         # Refresh memory charts with updated time-series data
         self._memory.load_trace(trace_data)
 
+        # Refresh Thread Legend (new threads appended, checkbox state kept)
+        # and Selection Details (re-renders the currently-selected segment)
+        # on every tick, matching post-process behaviour.
+        self._legend.update_live_trace(trace_data)
+        self._details.update_live_trace(trace_data)
+
         # Update event count in status bar
         n_ev  = trace_data.total_parsed_events()
+        n_mig = len(trace_data.migration_events)
         dur   = fmt_time(trace_data.total_duration)
         self._status_info.setText(
-            f'Events: {n_ev:,}  |  Duration: {dur}  |  ')
+            f'Events: {n_ev:,}  |  Migrations: {n_mig}  |  Duration: {dur}  |  ')
 
     def _on_provider_threads_ranked(self, ranked_threads: list) -> None:
-        """Handle updated thread rankings from a live provider."""
+        """Handle updated thread rankings from a live provider.
+
+        No-op: the Thread State Timeline is a post-process-only feature
+        (see docs/02-system-architecture.md §2.7.3), so _thread_state_vm is
+        None in live mode and LiveProvider no longer emits this signal.
+        Kept for API compatibility with the TraceProvider interface.
+        """
+        if self._thread_state_vm is None:
+            return
         self._thread_state_vm.initialize_slots(ranked_threads)
         self._timeline.load_thread_state_complete()
 
@@ -534,6 +564,8 @@ class MainWindow(QMainWindow):
         self._memory.activateWindow()
 
     def _show_heap_profiler(self) -> None:
+        if self._heap is None:
+            return
         self._heap.show()
         self._heap.raise_()
         self._heap.activateWindow()
@@ -541,7 +573,8 @@ class MainWindow(QMainWindow):
     # ── ELF path ──────────────────────────────────────────────────────────────
 
     def set_elf_path(self, path: str) -> None:
-        self._heap.set_elf_path(path)
+        if self._heap is not None:
+            self._heap.set_elf_path(path)
         # Configure the shared resolver and propagate to the thread state canvas
         self._resolver.set_elf(path)
         if (self._timeline._thread_state_section is not None):
@@ -601,7 +634,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         # Close modeless windows when main window closes
         self._memory.close()
-        self._heap.close()
+        if self._heap is not None:
+            self._heap.close()
         super().closeEvent(event)
 
     # ── About / shortcuts ─────────────────────────────────────────────────────
@@ -612,8 +646,8 @@ class MainWindow(QMainWindow):
             '<b>zTracer System Analyzer</b><br><br>'
             'Author: Aman Yadav (amanyada) — Qualcomm Inc.<br><br>'
             'An interactive trace viewer for Zephyr RTOS traces<br>'
-            'captured via CTF/babeltrace2.<br><br>'
-            '<b>Input:</b> babeltrace2-decoded .txt trace file<br>'
+            'captured via CTF.<br><br>'
+            '<b>Input:</b> ztrace/ folder (auto-decoded) or a decoded .txt trace file<br>'
             '<b>Stack:</b> Python + PySide6',
         )
 
@@ -634,13 +668,15 @@ class MainWindow(QMainWindow):
             '</table><br>'
             '<b>Click</b> on a segment to see details.<br>'
             '<b>Ctrl+O</b> to open a trace file.<br>'
-            '<b>Ctrl+M</b> to open Memory Dasboard window.<br>'
+            '<b>Ctrl+M</b> to open Memory Dashboard window.<br>'
             '<b>Ctrl+H</b> to open Heap Profiler window.<br><br>'
             '<b>Flag Markers:</b><br>'
             '<table>'
             '<tr><td><b>Shift+Click</b></td>'
             '<td>Place / remove a flag marker</td></tr>'
             '<tr><td><b>Ctrl+Shift+F</b></td>'
+            '<td>Toggle Flag Mode (enable/disable flag & range interactions)</td></tr>'
+            '<tr><td><b>Ctrl+Shift+C</b></td>'
             '<td>Clear all flag markers</td></tr>'
             '</table>',
         )

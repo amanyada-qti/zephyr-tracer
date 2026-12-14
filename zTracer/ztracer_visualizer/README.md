@@ -56,6 +56,10 @@ babeltrace2 ctf/ > trace.txt
 ```
 
 **Live mode** reads directly from a CTF capture directory while QEMU is running.
+It decodes `channel0_0` in-process via the same pure-Python `ctf_decoder` used
+by post-process mode — `babeltrace2` is not required in the common case
+(automatic fallback only). Not available in Live mode: Events Grid, Range
+Selection, the Thread State Timeline, and the Heap Profiler window.
 
 ---
 

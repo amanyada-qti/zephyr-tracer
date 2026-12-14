@@ -17,9 +17,10 @@ Heap Profiler, with the following performance improvements over the original:
     never calls the resolver during table rendering / scrolling.
 
 Tabs:
-  Tab 1 — Heap Allocations  : allocation table, call stack panel, leak report
-  Tab 2 — Allocation Flamegraph : call-path tree weighted by bytes + table
-  Tab 3 — Thread Profiling & CPU Flame Graph : hot functions + CPU flame graph
+  Tab 1 — Heap Allocations     : allocation table, call stack panel, leak report
+  Tab 2 — Allocation Flamegraph: call-path tree weighted by bytes + table
+  Tab 3 — Call-Chain Ledger    : per-thread owner/releaser memory ledger tree
+  Tab 4 — CPU Flame Graph      : hot functions + CPU flame graph
 """
 
 from __future__ import annotations
@@ -244,15 +245,22 @@ class AllocRecord:
     batch resolution) so _AllocTableModel never calls the resolver during
     table rendering / scrolling.
     """
-    __slots__ = ('seq', 'ts', 'tid', 'tid_name', 'size', 'frames',
+    __slots__ = ('seq', 'ts', 'tid', 'tid_name', 'thread_idx', 'size', 'frames',
                  'leaked', 'resolved_frames')
 
     def __init__(self, seq: int, ts: float, tid: int, tid_name: str,
-                 size: int, frames: List[int], leaked: bool = False):
+                 size: int, frames: List[int], leaked: bool = False,
+                 thread_idx: int = 0):
         self.seq             = seq
         self.ts              = ts
         self.tid             = tid
         self.tid_name        = tid_name
+        # Stable sequential thread index (from TraceData._build_tid_to_idx()),
+        # used for coloring so this view's colors match the CPU Core Lanes,
+        # Thread Legend, and Memory Dashboard (all of which color by
+        # thread_idx, not by the raw TID).  Defaults to 0 when the tid has
+        # no known mapping (e.g. pre-probe-start allocations).
+        self.thread_idx       = thread_idx
         self.size            = size
         self.frames          = frames
         self.leaked          = leaked
@@ -315,7 +323,7 @@ class _AllocTableModel(QAbstractTableModel):
             if col == _COL_LEAKED and rec.leaked:
                 return QBrush(QColor(RED_ERR))
             if col == _COL_THREAD:
-                return QBrush(QColor(thread_color(rec.tid & 0xFF)))
+                return QBrush(QColor(thread_color(rec.thread_idx)))
             return QBrush(QColor(TEXT_COLOR))
 
         if role == Qt.FontRole:
@@ -1177,9 +1185,16 @@ class HeapProfilerPanel(QWidget):
       - Interactive flamegraph (width = bytes allocated through each call path)
       - Call path summary table (sorted by bytes)
 
-    Tab 3: Thread Profiling & CPU Flame Graph
+    Tab 3: Call-Chain Ledger
+      - Per-thread owner/releaser memory ledger tree (QTreeView)
+      - Top Allocation Sites flat table
+
+    Tab 4: CPU Flame Graph
       - Hot Functions list (application functions, kernel noise filtered)
       - CPU Flame Graph (width = sample count)
+
+    Tabs 2-4 are omitted in live mode (mode='live') to avoid heavy
+    computation overhead during real-time streaming.
     """
 
     # Emitted when "Resolve Symbols" completes successfully.
@@ -2030,7 +2045,7 @@ class HeapProfilerPanel(QWidget):
         td = self._trace_data
         if not td.has_callstack_data():
             self._stats_lbl.setText(
-                'No call stack data — rebuild with CONFIG_ZTRACER_HEAP_CALLSTACK=y')
+                'No call stack data — rebuild with CONFIG_FRAME_POINTER=y')
             self._model.load([])
             return
 
@@ -2111,10 +2126,11 @@ class HeapProfilerPanel(QWidget):
                 continue
             ts, tid, size = alloc_info
             tid_name = _tid_name(tid)
+            thread_idx = tid_to_idx.get(tid, 0)
             records.append(AllocRecord(
                 seq=seq, ts=ts, tid=tid, tid_name=tid_name,
                 size=size, frames=[f for f in frames if f != 0],
-                leaked=False
+                leaked=False, thread_idx=thread_idx,
             ))
 
         # ── Compute leaked status ─────────────────────────────────────────────
@@ -2238,7 +2254,7 @@ class HeapProfilerPanel(QWidget):
                     f'\u26a0  {name:<24}  outstanding: {_fmt_bytes(outstanding)}'
                     f'  (allocated: {_fmt_bytes(alloc_total)}, freed: {_fmt_bytes(freed)})')
                 leaked_recs = [r for r in self._all_records
-                               if r.tid == tid and r.frames][:5]
+                               if r.tid == tid and r.leaked and r.frames][:5]
                 for rec in leaked_recs:
                     lines.append(f'     seq={rec.seq}  size={_fmt_bytes(rec.size)}  t={fmt_time(rec.ts)}')
                     for d, pc in enumerate(rec.frames[:4]):
@@ -2459,7 +2475,7 @@ class HeapProfilerPanel(QWidget):
         if not rec.frames:
             html += f"""
 <div style='color:{CD};padding:8px;'>
-  No call stack data &mdash; rebuild with CONFIG_ZTRACER_HEAP_CALLSTACK=y
+  No call stack data &mdash; rebuild with CONFIG_FRAME_POINTER=y
 </div></div>"""
             self._cs_text.setHtml(html)
             return
@@ -2605,13 +2621,25 @@ class HeapProfilerPanel(QWidget):
             self._thread_combo.addItem(f'{name}  (idx={tidx})', userData=tidx)
         self._thread_combo.blockSignals(False)
 
-        n_samples = len(set(
-            (ts, tidx) for ts, tidx, depth, pc in td.thread_callstack_events
+        sample_ts = sorted(set(
+            ts for ts, tidx, depth, pc in td.thread_callstack_events
             if depth == 0
         ))
+        n_samples = len(sample_ts)
         n_threads = len(set(tidx for _, tidx, _, _ in td.thread_callstack_events))
+        # Compute the actual sampling interval empirically from consecutive
+        # sample timestamps (median delta), rather than a hardcoded value —
+        # the real interval is a firmware Kconfig setting
+        # (CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS) that is not present
+        # anywhere in the trace data itself.
+        if len(sample_ts) >= 2:
+            deltas = sorted(b - a for a, b in zip(sample_ts, sample_ts[1:]) if b > a)
+            median_delta = deltas[len(deltas) // 2] if deltas else 0.0
+            interval_str = f'~{median_delta * 1000:.0f}ms'
+        else:
+            interval_str = 'unknown'
         self._prof_stats_lbl.setText(
-            f'{n_samples:,} samples  |  {n_threads} threads  |  interval: 1000ms')
+            f'{n_samples:,} samples  |  {n_threads} threads  |  interval: {interval_str}')
 
         self._refresh_hot_functions(-1)
 

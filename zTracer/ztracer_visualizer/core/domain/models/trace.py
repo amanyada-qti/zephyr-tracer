@@ -49,6 +49,24 @@ def _hsl_to_hex(h: float, s: float, l: float) -> str:
     return f'#{int(r * 255):02x}{int(g * 255):02x}{int(b * 255):02x}'
 
 
+def fmt_time(t: float) -> str:
+    """Format a time value in seconds to a human-readable string.
+
+    Canonical implementation — lives in the domain layer (alongside
+    thread_color()) so that domain code (e.g. call_timeline.py) can format
+    durations without importing from the presentation layer.  dark_theme.py
+    (presentation) imports this function from here, mirroring the existing
+    thread_color() pattern.
+    """
+    if t >= 1.0:
+        return f'{t:.3f}s'
+    if t >= 1e-3:
+        return f'{t * 1e3:.2f}ms'
+    if t >= 1e-6:
+        return f'{t * 1e6:.1f}\u00b5s'
+    return f'{t * 1e9:.0f}ns'
+
+
 def thread_color(thread_idx: int) -> str:
     """
     Stable deterministic per-thread pastel color.
@@ -81,7 +99,7 @@ class Segment:
     """
     __slots__ = (
         'start_time', 'end_time', 'core_id',
-        'thread_idx', 'priority', 'label', 'color', 'is_cpu_row',
+        'thread_idx', 'label', 'color', 'is_cpu_row',
     )
 
     def __init__(
@@ -90,7 +108,6 @@ class Segment:
         end_time:   float,
         core_id:    int,
         thread_idx: int,
-        priority:   int,
         label:      str,
         color:      str,
         is_cpu_row: bool,
@@ -99,7 +116,6 @@ class Segment:
         self.end_time   = end_time
         self.core_id    = core_id
         self.thread_idx = thread_idx
-        self.priority   = priority
         self.label      = label
         self.color      = color
         self.is_cpu_row = is_cpu_row
@@ -353,23 +369,46 @@ class TraceData:
 
     @property
     def slab_info_events(self) -> List[tuple]:
-        """Per-slab block_size and num_blocks from perf_slab_info events.
+        """Per-slab index and num_blocks from perf_slab_info events.
 
         Each entry: (ts: float, arg0: int, arg1: int)
-          arg0 = (slab_idx << 16) | (block_size & 0xFFFF)
+          arg0 = slab_idx (plain index, NOT bit-packed with block_size —
+                 block_size is not accessible through the Zephyr v4.3.0
+                 public API; see slab_block_size() below)
           arg1 = num_blocks (total capacity)
 
         Empty list for traces captured before the Tier-2 firmware.
         """
         return self.events.get('perf_slab_info', [])
 
-    def slab_block_size(self, slab_idx: int) -> int:
-        """Return the block size in bytes for slab_idx.
+    @property
+    def slab_blksz_events(self) -> List[tuple]:
+        """Per-slab real block size from perf_slab_blksz events.
 
-        block_size is not accessible through the Zephyr v4.3.0 public API.
-        Always returns 64 (the default slab block size used by the probe).
+        Each entry: (ts: float, arg0: int, arg1: int)
+          arg0 = slab_idx
+          arg1 = block_size in bytes (slab->info.block_size, read directly
+                 from the kernel's k_mem_slab struct by the probe)
+
+        Empty list for traces captured before this event existed;
+        slab_block_size() falls back to 64 in that case for backward
+        compatibility.
         """
-        return 64   # Zephyr v4.3.0 public API does not expose block_size
+        return self.events.get('perf_slab_blksz', [])
+
+    def slab_block_size(self, slab_idx: int) -> int:
+        """Return the real block size in bytes for slab_idx.
+
+        Reads the actual block size emitted by the probe via
+        perf_slab_blksz (arg0=slab_idx, arg1=block_size), which the probe
+        reads directly from slab->info.block_size — no longer a hard-coded
+        guess.  Falls back to 64 (the common default) only for older
+        traces captured before this event existed.
+        """
+        for _ts, arg0, arg1 in reversed(self.slab_blksz_events):
+            if arg0 == slab_idx:
+                return arg1
+        return 64   # fallback for traces captured before perf_slab_blksz existed
 
     def slab_num_blocks(self, slab_idx: int) -> Optional[int]:
         """Return the total block capacity for slab_idx, or None.
@@ -381,6 +420,47 @@ class TraceData:
                 return arg1
         return None
 
+    def average_slab_block_size(self) -> int:
+        """Return a capacity-weighted average block size across all slabs.
+
+        Used for aggregate (non-per-slab) byte calculations — e.g. the
+        Dynamic RAM chart's slab_used/slab_free series, which only carries
+        a summed block *count* at each timestamp without a per-slab index.
+        When every slab uses the same block size (the common case), this
+        returns exactly that size.  When slabs differ, it returns the
+        weighted average.
+
+        Falls back to 64 (the common default) if no perf_slab_blksz events
+        exist (older firmware images) or no slabs are present at all.
+        """
+        if not self.slab_blksz_events:
+            return 64
+
+        # Collect the latest (slab_idx -> block_size) and (slab_idx -> total
+        # blocks) snapshots, then compute a weighted average.
+        latest_blksz: Dict[int, int] = {}
+        for _ts, slab_idx, blksz in self.slab_blksz_events:
+            latest_blksz[slab_idx] = blksz
+
+        latest_blocks: Dict[int, int] = {}
+        for _ts, slab_idx, total in self.slab_info_events:
+            latest_blocks[slab_idx] = total
+
+        total_weighted_bytes = 0
+        total_blocks = 0
+        for slab_idx, blksz in latest_blksz.items():
+            blocks = latest_blocks.get(slab_idx, 1)
+            total_weighted_bytes += blksz * blocks
+            total_blocks += blocks
+
+        if total_blocks == 0:
+            # No capacity data yet — fall back to a plain (unweighted)
+            # average of the known block sizes.
+            sizes = list(latest_blksz.values())
+            return int(sum(sizes) / len(sizes)) if sizes else 64
+
+        return int(total_weighted_bytes / total_blocks)
+
     # ── Derived metrics ───────────────────────────────────────────────────────
 
     _CYCLES_SCALE = 1000
@@ -390,12 +470,33 @@ class TraceData:
         return sum(loads) / len(loads) if loads else None
 
     def thread_latest_util(self, thread_idx: int) -> Optional[float]:
+        """CPU utilization % for thread_idx; falls back to thread_segments
+        when perf_thread_util is missing or zero."""
         vals = [u for ts, tidx, u in self.thread_util_events if tidx == thread_idx]
-        return vals[-1] if vals else None
+        if vals and vals[-1] > 0:
+            return float(vals[-1])
+
+        segs = self.thread_segments.get(thread_idx)
+        if segs and self.total_duration > 0:
+            total_exec = sum(dur for _start, dur, _cpu in segs)
+            return min(100.0, (total_exec / self.total_duration) * 100.0)
+
+        return float(vals[-1]) if vals else None
 
     def thread_latest_prio(self, thread_idx: int) -> Optional[int]:
+        """Return the latest known priority for thread_idx, or None.
+
+        Checks perf_thread_prio events first (probe-emitted).  Falls back to
+        the native thread_switched_in/out priority (captured in
+        '_thread_prios' by strategies.build_trace_data()) for threads that
+        have no matching perf_thread_prio event — e.g. threads indexed only
+        via native context switches, or threads that ran before the probe's
+        first poll.
+        """
         vals = [p for ts, tidx, p in self.thread_prio_events if tidx == thread_idx]
-        return vals[-1] if vals else None
+        if vals:
+            return vals[-1]
+        return self.events.get('_thread_prios', {}).get(thread_idx)
 
     def thread_migration_count(self, thread_idx: int) -> int:
         return sum(1 for ts, cpu_id, tidx in self.migration_events
@@ -461,12 +562,17 @@ class TraceData:
 
     @property
     def shadow_overflow_events(self) -> List[tuple]:
-        """Shadow table overflow diagnostic events (perf_heap_shadow_ovf).
+        """Shadow table overflow diagnostic events (perf_heap_shadow_o).
 
         Each entry: (ts: float, overflow_count: int, shadow_size: int)
         Empty list when no overflow occurred.
+
+        Accepts both the canonical name ('perf_heap_shadow_o', the probe's
+        actual truncated event name) and the legacy/alternate key
+        ('perf_heap_shadow_ovf') for backward compatibility.
         """
-        return self.events.get('perf_heap_shadow_ovf', [])
+        return (self.events.get('perf_heap_shadow_o', [])
+                or self.events.get('perf_heap_shadow_ovf', []))
 
     def has_free_attribution(self) -> bool:
         """Return True if this trace contains free-site attribution data.
@@ -530,6 +636,15 @@ class TraceData:
 
     @property
     def guard_band_total(self) -> int:
+        """Theoretical maximum guard-band footprint (page_size * ZT_MAX_THREADS).
+
+        NOT a runtime measurement — Zephyr's public API does not expose
+        actual per-thread guard-band usage.  The probe emits
+        (CONFIG_MMU_PAGE_SIZE, ZT_MAX_THREADS) as compile-time constants on
+        every interval.  This property multiplies them to report the
+        worst-case total footprint if every thread slot used a full guard
+        page, not a measured value.
+        """
         ev = self.guard_band_events
         if ev and ev[-1][1] > 0:
             return ev[-1][1] * ev[-1][2]
@@ -560,12 +675,21 @@ class TraceData:
         return ev[-1][1] if ev else 0
 
     @property
-    def free_page_frames(self) -> int:
+    def total_page_frames(self) -> int:
+        """Total page-frame count (arg0 of perf_page_frames).
+
+        Computed by the probe at compile time as
+        (CONFIG_SRAM_SIZE * 1024) / CONFIG_MMU_PAGE_SIZE — NOT a live
+        measurement.  Free-frame count is not available via Zephyr's
+        public API (no k_mem_num_free_page_frames_get()), so there is no
+        corresponding "free frames" accessor.
+        """
         ev = self.page_frame_events
         return ev[-1][1] if ev else 0
 
     @property
-    def total_page_frames(self) -> int:
+    def page_frame_size(self) -> int:
+        """Page size in bytes (arg1 of perf_page_frames, == CONFIG_MMU_PAGE_SIZE)."""
         ev = self.page_frame_events
         return ev[-1][2] if ev else 0
 

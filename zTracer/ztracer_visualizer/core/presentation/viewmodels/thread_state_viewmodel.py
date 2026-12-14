@@ -8,7 +8,10 @@ Responsibilities:
   1. Receive pre-sorted ranked thread list from ThreadStateWorker.
   2. Maintain a fixed 10-slot active lane list (active_slots).
   3. Expose swap_lane() for interactive per-slot thread replacement.
-  4. Expose viewport state (scale_x, offset_x) for synchronized zoom/pan.
+  4. Expose viewport state (t_start, t_end) for synchronized zoom/pan.
+     (scale_x/offset_x are NOT stored here — the canvas computes them
+     dynamically on every paintGL() call from its own widget width; see
+     set_viewport() below.)
   5. Emit state_changed whenever the slot list or viewport changes.
 
 Design:

@@ -306,10 +306,12 @@ class TestHeapProfilerLiveMode(unittest.TestCase):
         self.assertEqual(panel._tabs.count(), 1,
                          'Live mode must show only Tab 1 (Heap Allocations)')
 
-    def test_post_process_mode_has_three_tabs(self):
+    def test_post_process_mode_has_four_tabs(self):
         panel = self._make_panel('post_process')
-        self.assertEqual(panel._tabs.count(), 3,
-                         'Post-process mode must show all three tabs')
+        self.assertEqual(panel._tabs.count(), 4,
+                         'Post-process mode must show all four tabs '
+                         '(Heap Allocations, Allocation Flamegraph, '
+                         'Call-Chain Ledger, CPU Flame Graph)')
 
     def test_live_mode_no_prof_stats_lbl_attribute(self):
         """Tab 3 widgets must not exist in live mode."""

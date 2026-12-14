@@ -22,7 +22,7 @@ TARGET (Zephyr RTOS)                        HOST
 
 **Two event sources:**
 - **Push (kernel)** — `thread_switched_in/out` on every context switch (carries `cpu_id`, `thread_id`, `prio`, `name`)
-- **Poll (probe)** — all `perf_*` events emitted every `CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` (default 1000 ms)
+- **Poll (probe)** — all `perf_*` events emitted every `CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS` (default 1000 ms)
 
 ---
 

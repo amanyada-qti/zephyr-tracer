@@ -104,7 +104,7 @@ kernel internals**:
 | **Call-Chain Ledger** | Heap Profiler | Per-thread call-chain memory accounting with cross-chain free attribution |
 | **Hot Functions Table** | Heap Profiler | CPU time per function (inclusive and exclusive modes) |
 | **CPU Flamegraph** | Heap Profiler | Call-stack tree weighted by CPU sample count |
-| **Live Streaming Mode** | All | Real-time dashboard updated as trace data arrives |
+| **Live Streaming Mode** | CPU Dashboard (except Thread State lanes), Memory Dashboard | Real-time dashboard updated as trace data arrives; Heap Profiler, Thread State Timeline, Event Table, and Range Selection are Post-Process only |
 | **Post-Process Mode** | All | Offline analysis of captured `.txt` trace files |
 | **Symbol Resolution** | Heap Profiler | `addr2line` integration for function name resolution |
 | **Call Timeline Tooltip** | CPU Dashboard | Per-thread nested call tree on RUNNING/PENDING segment hover (requires `-finstrument-functions`) |

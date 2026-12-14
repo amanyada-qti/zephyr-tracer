@@ -51,6 +51,12 @@ typedef void (*ztracer_probe_mod_threshold_cb_t)(uint32_t load_x10);
 /**
  * @brief Register a one-shot callback for when CPU load crosses a threshold.
  *
+ * @warning RESERVED FOR FUTURE USE — NOT CURRENTLY IMPLEMENTED.
+ *          The current implementation is a no-op stub: it discards both
+ *          arguments and always returns 0.  No threshold is stored and the
+ *          callback is never invoked.  Do not rely on this API until this
+ *          notice is removed.
+ *
  * @param threshold_x10  Load threshold in 0.1% units (e.g., 800 = 80.0%)
  * @param cb             Callback to invoke on threshold crossing (NULL to clear)
  * @return 0 on success

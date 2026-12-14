@@ -318,7 +318,7 @@ def format_call_tree(
     if not frames:
         return []
 
-    from core.presentation.themes.dark_theme import fmt_time   # local import avoids circular dep
+    from core.domain.models.trace import fmt_time   # domain-layer formatter (A13 fix)
 
     # ── Lazy resolver helper ──────────────────────────────────────────────────
     # Resolves a frame's display name at render time.

@@ -29,6 +29,7 @@ Usage:
 
 import sys
 import os
+import signal
 import argparse
 import logging
 from pathlib import Path
@@ -46,6 +47,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # ── PySide6 ───────────────────────────────────────────────────────────────────
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 # ── Core imports ──────────────────────────────────────────────────────────────
@@ -126,6 +128,14 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName('zTracer Post-Process Analyzer')
     app.setOrganizationName('Qualcomm')
+
+    # Qt's event loop only processes SIGINT when Python bytecode runs; a
+    # periodic no-op timer plus an app.quit() handler ensures Ctrl+C exits
+    # immediately and cleanly instead of raising inside a Qt virtual override.
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    _sigint_timer = QTimer()
+    _sigint_timer.timeout.connect(lambda: None)
+    _sigint_timer.start(200)
 
     window = MainWindow()
     window.show()

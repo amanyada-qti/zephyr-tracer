@@ -1,0 +1,235 @@
+# zTracer host tools
+
+Host-side tools for decoding and viewing a zTracer capture. A capture is the
+`ztrace/` folder retrieved from the target: `ztrace.bin` plus `metadata`, both
+written by the on-target `trace_save` command.
+
+| File | Who uses it | Purpose |
+|---|---|---|
+| `ztrace_decode.py` | End users | Decodes `ztrace.bin` + `metadata` into `trace.txt` (Windows or Linux) |
+| `build_ztracer_viewer.sh` | Maintainers (Linux) | Builds the standalone `ztracer_viewer` executable |
+| `build_ztracer_viewer.ps1` | Maintainers (Windows) | Builds the standalone `ztracer_viewer.exe` executable |
+
+The `archive/` folder holds older scripts that are kept for reference only.
+They are not part of the current workflow.
+
+## Typical workflow
+
+```text
+target: trace_save  ->  ztrace/ztrace.bin + ztrace/metadata
+host:   python3 ztrace_decode.py ztrace/   ->  ztrace/trace.txt
+host:   ztracer_viewer --file ztrace/trace.txt --elf zephyr.elf
+```
+
+---
+
+## ztrace_decode.py — decode a capture to trace.txt
+
+Converts the raw CTF binary (`ztrace.bin`) into human-readable text
+(`trace.txt`) that the visualiser loads.
+
+- **Pure Python:** standard library only. No `pip install` and no `babeltrace2`
+  needed, so it runs the same way on Windows and Linux.
+- **Self-contained:** a single file with no imports from this repo. You can
+  download just this file; no repo clone is needed.
+- **Reads the layout at runtime:** it parses the CTF TSDL `metadata` file each
+  time it runs, so it follows event and field changes in the firmware
+  automatically.
+- **Validated:** its output was checked against `babeltrace2` on a real
+  64,276-event capture, with identical event names and field values.
+
+### Requirements
+- Python 3.6 or later.
+
+### Input
+One of the following:
+- The `ztrace/` folder. The script uses `ztrace.bin` inside it. If that file is
+  not present, it uses the first `*.bin` file in alphabetical order.
+- A direct path to the `.bin` file.
+
+The `metadata` file must be next to the `.bin` file, or passed with `--metadata`.
+
+### Output
+- `trace.txt` (default location: `<ztrace_folder>/trace.txt`).
+- One event per line, in the same format as `babeltrace2`:
+
+  ```text
+  [00:00:00.000002083] thread_switched_out: { thread_id = 2851297384, name = "shell_uart", cpu_id = 1, prio = 0 }
+  [00:00:00.000005052] idle:
+  ```
+
+Two differences from `babeltrace2`:
+- Timestamps start at `00:00:00` (the first event) instead of absolute time.
+- There is no `(+delta)` column.
+
+The visualiser only uses relative time, so neither difference affects it.
+
+### Usage
+```bash
+python3 ztrace_decode.py ztrace/                         # writes ztrace/trace.txt
+python3 ztrace_decode.py ztrace/ztrace.bin               # direct .bin path
+python3 ztrace_decode.py ztrace/ --out /tmp/trace.txt    # custom output path
+python3 ztrace_decode.py run2.bin --metadata ztrace/metadata
+```
+
+On Windows, use `python` instead of `python3` if needed.
+
+| Option | Description |
+|---|---|
+| `ztrace_input` | `ztrace/` folder or path to the `.bin` file (required) |
+| `--out <path>` | Output file (default: `<ztrace_folder>/trace.txt`) |
+| `--metadata <path>` | Explicit metadata file (default: sibling `metadata` file) |
+
+### Exit codes
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 2 | Bad input: path not found, empty `.bin`, or no metadata |
+| 3 | Metadata parse failed (not a CTF TSDL file, or no types/events found) |
+| 4 | No events decoded (`ztrace.bin` and `metadata` do not match) |
+| 130 | Interrupted (Ctrl+C) |
+
+### Warnings
+- **`Last event truncated ... zero-padded`:** this is normal. The trace buffer
+  usually ends partway through an event. All earlier events are kept.
+- **`No event class with ID 0x...; stopping decode`:** decoding hit an event ID
+  that is not in the metadata. Everything before that point is kept. This
+  usually means the metadata comes from a different firmware build than the
+  trace.
+
+---
+
+## build_ztracer_viewer.sh — build the Linux viewer executable
+
+Packages the PySide6 visualiser (`../ztracer_visualizer/`) into one standalone
+binary using PyInstaller. The binary contains the Python interpreter, the Qt
+libraries and the visualiser code, so end users need no Python, venv or pip.
+
+This is a maintainer step. Run it once per visualiser release, or whenever
+`ztracer_visualizer/` changes, then share the resulting binary.
+
+### Requirements
+- Linux with `python3`, including the `venv` module.
+- Network access to PyPI.
+- `zephyr-tracer` already cloned. The script does not clone anything.
+  `ztracer_visualizer/` must be a sibling of `tool/`:
+
+  ```text
+  zephyr-tracer/zTracer/
+  ├── tool/                  <- run the script from here
+  └── ztracer_visualizer/    <- must exist (post_process/main.py, requirements.txt, core/)
+  ```
+
+  If the folder is missing, clone the repo first:
+
+  ```bash
+  git clone git@github.com:qualcomm-zephyr/zephyr-tracer.git
+  ```
+
+### Usage
+```bash
+cd zephyr-tracer/zTracer/tool
+bash build_ztracer_viewer.sh
+bash build_ztracer_viewer.sh --help
+```
+
+### What it does
+1. Checks that `../ztracer_visualizer/post_process/main.py` exists.
+2. Creates a temporary build venv (`tool/.ztrace_build_venv`) and installs
+   `ztracer_visualizer/requirements.txt` plus `pyinstaller` into it.
+3. Runs `pyinstaller --onefile`, bundling `ztracer_visualizer/core/` into the
+   binary.
+4. Deletes the temporary venv and the PyInstaller work and spec folders.
+
+### Output
+- `zephyr-tracer/executable/linux/ztracer_viewer`.
+- An existing binary at that path is replaced on every run.
+
+---
+
+## build_ztracer_viewer.ps1 — build the Windows viewer executable
+
+The Windows (PowerShell) equivalent of `build_ztracer_viewer.sh`. It produces
+`ztracer_viewer.exe`, which is about 50 MB.
+
+### Requirements
+- Windows with Python 3 on `PATH` as `python`.
+- Network access to PyPI.
+- The same `tool/` and `ztracer_visualizer/` sibling layout as the Linux
+  script.
+
+### Usage
+```powershell
+cd zephyr-tracer\zTracer\tool
+.\build_ztracer_viewer.ps1
+```
+
+If PowerShell blocks the script because of its execution policy, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_ztracer_viewer.ps1
+```
+
+### What it does
+The same four steps as the Linux script. It uses its own temporary folders
+(`.ztrace_build_venv_win`, `.pyinstaller_build_win`, `.pyinstaller_spec_win`)
+and deletes them afterwards.
+
+"Library not found" DLL warnings during the PyInstaller step refer to standard
+Windows system DLLs and are harmless.
+
+### Output
+- `zephyr-tracer\executable\windows\ztracer_viewer.exe`.
+- An existing binary at that path is replaced on every run.
+
+---
+
+## Running the viewer executable
+
+Linux:
+
+```bash
+./ztracer_viewer --file ztrace/trace.txt --elf zephyr.elf
+```
+
+Windows:
+
+```powershell
+ztracer_viewer.exe --file ztrace\trace.txt --elf zephyr.elf
+```
+
+| Option | Description |
+|---|---|
+| `--file <trace.txt>` | Decoded trace produced by `ztrace_decode.py`. It can also be passed as the first positional argument. |
+| `--elf <zephyr.elf>` | Optional. Resolves call-stack addresses to function names. The file is in the firmware build output, for example `wasp_proc/zephyr/build/apss_img/armv8/<variant>/zephyr/zephyr.elf`. |
+| `--debug` | Enables debug logging. |
+
+Call-stack symbol names are resolved by running `addr2line` against
+`zephyr.elf`, so `addr2line` must be on `PATH`. Without it, the views show raw
+hex addresses instead of function names.
+
+For faster symbol resolution, keep `zephyr.elf` and `ztrace/` on a local disk
+rather than a network share.
+
+## Prebuilt Executables
+
+Standalone binaries of the `ztracer_viewer` are provided for both Linux and Windows. These binaries include the Python interpreter and all dependencies, so no local Python installation is required.
+
+- **Linux**: `executable/linux/ztracer_viewer`
+- **Windows**: `executable/windows/ztracer_viewer.exe`
+
+## Visualise the trace (ztracer_viewer)
+
+Download the prebuilt `ztracer_viewer` executable for your OS from the
+`main` branch of
+[zephyr-tracer](https://github.com/qualcomm-zephyr/zephyr-tracer):
+- Linux: `executable/linux/ztracer_viewer`
+- Windows: `executable/windows/ztracer_viewer.exe`
+
+No clone, no Python, no virtual environment is needed to run it. `zephyr.elf`
+(optional, for call-stack symbolication) can be found in the build output,
+e.g. `wasp_proc/zephyr/build/apss_img/armv8/<variant>/zephyr/zephyr.elf`.
+
+```bash
+./ztracer_viewer --file trace.txt --elf zephyr.elf
+```

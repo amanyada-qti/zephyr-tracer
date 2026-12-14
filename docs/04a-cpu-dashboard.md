@@ -42,8 +42,9 @@ It renders a multi-section, horizontally-synchronized timeline that shows:
 ## 2. Probe-Side Data Collection
 
 All CPU Dashboard data is emitted by `ztracer_probe_mod.c` every
-`CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` (default 1000 ms), except
-context-switch events which are pushed by the Zephyr kernel on every preemption.
+`CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS` (default 1000 ms) — the probe's single
+shared sampling interval for all polled `perf_*` events, except context-switch events which are pushed by the Zephyr kernel on every
+preemption.
 
 ### 2.1 Events
 
@@ -106,8 +107,7 @@ emit("perf_tname3", idx, packed_bytes_12_15); /* bytes 12..15 */
 
 The standard Zephyr CTF subsystem does not include `cpu_id` or `prio` in
 `thread_switched_in/out`. Without the patch, the visualizer falls back to Strategy 3
-(polling-based, lower temporal resolution). The patch adds these fields and the
-`named_event_ext` type used by the probe.
+(polling-based, lower temporal resolution).
 
 ### 2.6 Required Kconfig
 
@@ -118,7 +118,7 @@ The standard Zephyr CTF subsystem does not include `cpu_id` or `prio` in
 | `CONFIG_SCHED_THREAD_USAGE=y` | Required by `k_thread_runtime_stats_get()` |
 | `CONFIG_THREAD_NAME=y` | Enables `k_thread_name_get()` |
 | `CONFIG_THREAD_MONITOR=y` | Enables `k_thread_foreach()` |
-| `CONFIG_MP_MAX_NUM_CPUS` | Number of cores (must match `NUM_CPUS` in visualizer) |
+| `CONFIG_MP_MAX_NUM_CPUS` | Number of cores (auto-detected by the visualizer from the trace; no manual `NUM_CPUS` match needed — see §4.6) |
 
 ---
 
@@ -169,7 +169,7 @@ Every thread execution block is a `Segment` object:
 class Segment:
     __slots__ = (
         'start_time', 'end_time', 'core_id',
-        'thread_idx', 'priority', 'label', 'color', 'is_cpu_row',
+        'thread_idx', 'label', 'color', 'is_cpu_row',
     )
 ```
 
@@ -179,7 +179,6 @@ class Segment:
 | `end_time` | `float` | Relative seconds from trace start |
 | `core_id` | `int` | CPU core index (0-based) |
 | `thread_idx` | `int` | Stable sequential thread index |
-| `priority` | `int` | Zephyr thread priority at time of segment |
 | `label` | `str` | Thread name (e.g., `cam_encoder`) |
 | `color` | `str` | Pre-computed hex color string |
 | `is_cpu_row` | `bool` | `True` for CPU lane segments |
@@ -287,9 +286,10 @@ def cpu_load_events(self) -> List[tuple]:
     # Each event: (ts: float, cpu_id: int, load_pct: float)
 ```
 
-The probe emits `perf_cpu_load` events every `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` (default
-2000 ms). Each event carries the CPU utilization percentage for one core since the last
-sample.
+The probe emits `perf_cpu_load` events every `CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS`
+(default 1000 ms) — the same shared probe sampling interval used for all other polled
+`perf_*` events. Each event carries the CPU utilization percentage for one core since
+the last sample.
 
 ### 5.2 Per-Core Average Load
 
@@ -349,6 +349,10 @@ correct height allocation (`_FREQ_H_SU = 0.7` scene-units). No parsing logic for
 ---
 
 ## 7. Range Selection
+
+> **Post-Process only.** Range Selection is not available in Live Streaming
+> Mode. See `docs/02-system-architecture.md` §2.7.3.
+
 <img width="1428" height="228" alt="image" src="https://github.com/user-attachments/assets/267c95d1-f696-4889-af84-f8c2e346dfac" />
 
 ### 7.1 Selection Model
@@ -406,6 +410,11 @@ _PREV_LINE_ALPHA = 80           # preview line alpha
 ---
 
 ## 8. Thread State Timeline
+
+> **Post-Process only.** The Thread State Timeline (lanes and hover
+> tooltips) is not available in Live Streaming Mode. See
+> `docs/02-system-architecture.md` §2.7.3.
+
 <img width="1482" height="481" alt="image" src="https://github.com/user-attachments/assets/2e30e2ad-2b35-4e28-9053-c4d2192ea45e" />
 
 ### 8.1 Layout
@@ -664,8 +673,8 @@ graph LR
 
 | Action | Keyboard / Mouse | Behavior |
 |--------|-----------------|----------|
-| Zoom In | `+` button or scroll up | Multiply range by `ZOOM_IN_FACTOR = 2.0` |
-| Zoom Out | `-` button or scroll down | Multiply range by `ZOOM_OUT_FACTOR = 0.5` |
+| Zoom In | `+` button or scroll up | Divide visible range by `ZOOM_IN_FACTOR = 2.0` (halves the range) |
+| Zoom Out | `-` button or scroll down | Divide visible range by `ZOOM_OUT_FACTOR = 0.5` (doubles the range) |
 | Fit | `Fit` button | Reset viewport to full trace duration |
 | Pan Left | `◄ Pan` button | Shift left by `PAN_FRACTION = 20%` of range |
 | Pan Right | `Pan ►` button | Shift right by `PAN_FRACTION = 20%` of range |
@@ -800,9 +809,10 @@ file contains `thread_switched_in/out` and `thread_sched_ready` events.
 
 **Symptom:** Clicking on the timeline does not start a range selection.
 
-**Cause:** `flag_mode_active` is `True`. The toolbar "Flag Mode" button is active.
+**Cause:** `flag_mode_active` is `False`. Selection interactions are bypassed unless
+Flag Mode is active.
 
-**Fix:** Click the "Flag Mode" button in the toolbar to deactivate it.
+**Fix:** Click the "Flag Mode" button in the toolbar to activate it.
 
 ### 15.4 CPU Load Section Shows No Curves
 
@@ -812,7 +822,8 @@ file contains `thread_switched_in/out` and `thread_sched_ready` events.
 is disabled or the sampling period is too long relative to the trace duration.
 
 **Fix:** Ensure `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` in `prj.conf` and that the trace
-duration is at least `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` (default 2000 ms).
+duration is at least `CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS` (default 1000 ms) — the
+probe's shared sampling interval for all polled `perf_*` events.
 
 ### 15.5 Call Timeline Shows Hex Addresses Instead of Function Names
 

@@ -4,48 +4,22 @@
 @file symbol_resolver_worker.py
 @brief Background QThread for batch ELF symbol resolution.
 
-Resolves all unique PC addresses in a single addr2line pass per chunk,
-eliminating the per-address subprocess overhead that causes UI freezes.
+Resolves all unique PC addresses via addr2line, batched in chunks of
+500 addresses per invocation to minimize subprocess overhead. Runs on
+a background QThread so the UI never blocks.
 
-Performance history:
-  v1 (legacy, pre-worker): one addr2line -i subprocess call PER PC.
-      17,000+ calls for a typical 3,390-allocation trace.
-  v2 (two-pass batch): Pass 1 batched addr2line WITHOUT -i (ceil(N/500)
-      calls), then Pass 2 re-resolved every Zephyr kernel-namespace PC
-      (k_*/z_*/arch_*) INDIVIDUALLY with -i to correct inlining. Pass 2
-      could still spawn hundreds-to-thousands of calls on a kernel-heavy
-      trace, each one re-parsing the ELF's DWARF info from scratch.
-  v3 (this version): a SINGLE batched addr2line call per chunk, always
-      WITH -i (-a to disambiguate variable-length per-address output).
-      This resolves every PC — including inline-corrected kernel frames —
-      in ceil(N/500) calls total, with no separate individual-call pass.
-
-Investigation note (devcompute, Dec 2026): addr2line was measured at
-~0.93s/call identically whether invoked from a PyInstaller-frozen
-executable or a plain venv process, against the same 121MB zephyr.elf.
-The per-call cost is addr2line re-parsing the ELF's DWARF debug info from
-scratch on every invocation — NOT an environment/LD_LIBRARY_PATH issue.
-Batching to ceil(N/500) calls (this version) is therefore the fix that
-matters; it applies equally to frozen and non-frozen runs.
-
-Design:
-  - Processes addresses in chunks of 500 to avoid OS arg-list limits.
-  - Single pass per chunk: addr2line -a -f -C -i <addrs...>.  -a prints
-    the queried address before each address's (possibly multi-frame)
-    inline block, which makes splitting the variable-length -i output
-    per-address unambiguous.
-  - For each PC: the OUTERMOST frame is the real (non-inlined) function;
-    if more than one frame was returned, the INNERMOST frame is appended
-    as "[via inner]", matching the previous Pass-2 formatting exactly.
-  - Emits progress(done, total) for UI progress feedback.
-  - Emits finished() — result retrieved via get_result().
-  - Thread-safe: no shared mutable state with the main thread.
+Signals:
+  progress(done, total) — emitted after each chunk is resolved.
+  finished()             — emitted when resolution is complete; the
+                           result dict is retrieved via get_result().
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
+import shutil
 import subprocess
 from typing import Dict, List
 
@@ -59,20 +33,23 @@ log = logging.getLogger(__name__)
 _CHUNK_SIZE = 500
 
 
+def _addr2line_path() -> str:
+    """Resolves which addr2line binary to use: ZTRACER_ADDR2LINE env var
+    override if set, else addr2line on PATH. Returns '' if neither is
+    available."""
+    override = os.environ.get('ZTRACER_ADDR2LINE', '').strip()
+    if override and shutil.which(override):
+        return override
+    found = shutil.which('addr2line')
+    return found or ''
+
+
 class SymbolResolverWorker(QThread):
-    """
-    Background worker that resolves all unique PC addresses in batch.
+    """Background worker that resolves all unique PC addresses in batch.
 
-    Signals:
-        progress(done: int, total: int)  — emitted after each chunk
-        finished()                       — emitted once when complete
-
-    The resolved symbol cache is stored internally and retrieved via
-    get_result() after the finished signal is received.  This avoids
-    the PySide6 QVariantMap serialization error that occurs when a
-    Dict[int, str] is emitted through Signal(dict) across a thread
-    boundary (_pythonToCppCopy: Cannot copy-convert ... (dict) to C++).
-    """
+    The result is retrieved via get_result() (not emitted as a Signal
+    argument, to avoid PySide6's dict serialization errors across the
+    thread boundary)."""
 
     progress = Signal(int, int)   # (done, total)
     finished = Signal()           # parameterless — result retrieved via get_result()
@@ -111,12 +88,21 @@ class SymbolResolverWorker(QThread):
             self.finished.emit()
             return
 
+        addr2line_bin = _addr2line_path()
         total = len(self._pcs)
         done  = 0
 
+        if not addr2line_bin:
+            log.warning('addr2line not found on PATH — returning raw addresses.')
+            for pc in self._pcs:
+                result[pc] = f'0x{pc:08x}'
+            self._result = result
+            self.finished.emit()
+            return
+
         for i in range(0, total, _CHUNK_SIZE):
             chunk = self._pcs[i : i + _CHUNK_SIZE]
-            self._resolve_chunk(chunk, result)
+            self._resolve_chunk(addr2line_bin, chunk, result)
             done += len(chunk)
             self.progress.emit(done, total)
 
@@ -127,13 +113,8 @@ class SymbolResolverWorker(QThread):
 
     @staticmethod
     def _format_pairs(pairs: List[tuple]) -> str:
-        """Format parsed (func, loc) pairs exactly like the legacy
-        Pass-2 / _ElfResolver.resolve() single-PC -i output.
-
-        pairs is innermost-first, outermost-last (addr2line -i order).
-        The OUTERMOST frame is the real function; if there is more than
-        one frame, the INNERMOST is appended as "[via inner]".
-        """
+        """Formats (func, loc) pairs — innermost-first, addr2line -i
+        order — into 'func  (file:line)  [via inner]'."""
         if not pairs:
             return ''
         outer_func, outer_loc = pairs[-1]
@@ -146,26 +127,16 @@ class SymbolResolverWorker(QThread):
             return f'{outer_func}  [via {inner_func}]'
         return f'{outer_func}  ({outer_loc})' if outer_loc else outer_func
 
-    def _resolve_chunk(self, chunk: List[int], result: Dict[int, str]) -> None:
-        """
-        Resolve one chunk of addresses via a SINGLE addr2line -i call.
-
-        addr2line -a -f -C -i emits, for each queried address in order:
-          <queried address>          (because of -a)
-          <frame0 func>               (innermost; repeats for each inline level)
-          <frame0 file:line>
-          [<frame1 func>
-           <frame1 file:line>]
-          ...
-        The next block begins with the next queried address line, which
-        is always of the form "0x...." on its own — this is how we split
-        the otherwise variable-length per-address output deterministically.
-        """
+    def _resolve_chunk(self, addr2line_bin: str, chunk: List[int], result: Dict[int, str]) -> None:
+        """Resolves one chunk of addresses via a single addr2line -i
+        call. -a prints each queried address before its (possibly
+        multi-frame) output block, used below to split the
+        variable-length per-address output deterministically."""
         addrs = [f'0x{pc:08x}' for pc in chunk]
-        addr_set = set(addrs)
+        addr_set = set(chunk)   # PCs as ints, for value-based marker matching
         try:
             out = subprocess.check_output(
-                ['addr2line', '-e', self._elf, '-a', '-f', '-C', '-i'] + addrs,
+                [addr2line_bin, '-e', self._elf, '-a', '-f', '-C', '-i'] + addrs,
                 stderr=subprocess.DEVNULL,
                 timeout=60,
                 encoding='utf-8',
@@ -174,12 +145,15 @@ class SymbolResolverWorker(QThread):
             )
             lines = out.splitlines()
 
-            # Split into per-address blocks using the "-a" address markers.
+            # Marker lines are matched by integer value, not exact
+            # string equality, since addr2line pads the hex width to
+            # the ELF's address size (8 digits for 32-bit, 16 for 64-bit).
+            _MARKER_RE = re.compile(r'^0x[0-9a-fA-F]+$')
             blocks: List[List[str]] = []
             cur: List[str] = []
             for line in lines:
                 stripped = line.strip()
-                if stripped in addr_set:
+                if _MARKER_RE.match(stripped) and int(stripped, 16) in addr_set:
                     if cur:
                         blocks.append(cur)
                     cur = []

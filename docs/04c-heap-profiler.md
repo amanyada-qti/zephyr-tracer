@@ -23,6 +23,11 @@
 
 ## 1. Overview
 
+> **Post-Process only.** The Heap Profiler window is not available in Live
+> Streaming Mode — it depends on call-stack and per-thread heap-peak data
+> that is only reconstructed from a complete trace file. See
+> `docs/02-system-architecture.md` §2.7.3.
+
 The Heap Profiler is a four-tab advanced debugging window that provides:
 
 - **Tab 1 — Heap Allocations:** Individual allocation records with call stacks and leak detection.
