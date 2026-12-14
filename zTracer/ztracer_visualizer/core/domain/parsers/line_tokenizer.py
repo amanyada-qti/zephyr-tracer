@@ -129,6 +129,7 @@ def tokenize_trace_file(path: str) -> dict:
     first_ts: Optional[float] = None
 
     _tid_to_name:        Dict[int, str]            = {}
+    _tid_to_prio:        Dict[int, int]             = {}
     _idx_to_tid:         Dict[int, int]            = {}
     _idx_to_name_chunks: Dict[int, Dict[int, str]] = {}
     _thread_names:       Dict[int, str]            = {}
@@ -149,6 +150,15 @@ def tokenize_trace_file(path: str) -> dict:
             if m_tid and m_name:
                 tid_full = int(m_tid.group(1), 0)
                 _tid_to_name[tid_full & 0xFFFFFFFF] = m_name.group(1)
+            # thread_switched_in/out (and other native events carrying both
+            # thread_id and prio, e.g. thread_priority_set) report the
+            # thread's scheduler priority directly — capture it so threads
+            # without a matching perf_thread_prio event still show a
+            # Priority value in the Details panel.
+            m_prio = re.search(r'\bprio\s*=\s*(-?\d+)', line)
+            if m_tid and m_prio:
+                tid_full = int(m_tid.group(1), 0)
+                _tid_to_prio[tid_full & 0xFFFFFFFF] = int(m_prio.group(1))
 
         # ── Timestamp extraction ──────────────────────────────────────────────
         m_ts = _TS_RE.search(line)
@@ -412,6 +422,7 @@ def tokenize_trace_file(path: str) -> dict:
     result = dict(events)
     result['_thread_names']       = _thread_names
     result['_native_tid_to_name'] = _tid_to_name
+    result['_native_tid_to_prio'] = _tid_to_prio
     result['_thread_heap_peak']   = _thread_heap_peak
     result['_alloc_callstacks']   = _alloc_callstacks
     result['_seq_to_ptr']         = _seq_to_ptr

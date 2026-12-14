@@ -115,6 +115,28 @@ def _scroll_wrap(widget: QWidget) -> QScrollArea:
     return sa
 
 
+def _aggregate_by_slab_idx(events: list) -> list:
+    """Collapse per-slab (ts, slab_idx, value) events into one (ts, total)
+    point per poll cycle, summed across all slabs. Plotting raw per-slab
+    events on one line draws a vertical spike at each tick instead of a
+    smooth aggregate curve."""
+    if not events:
+        return []
+    per_slab: dict = {}
+    seen_in_cycle: set = set()
+    out: list = []
+    last_ts = None
+    for ts, slab_idx, value in events:
+        if slab_idx in seen_in_cycle:
+            out.append((last_ts if last_ts is not None else ts, sum(per_slab.values())))
+            seen_in_cycle = set()
+        per_slab[slab_idx] = value
+        seen_in_cycle.add(slab_idx)
+        last_ts = ts
+    out.append((last_ts, sum(per_slab.values())))
+    return out
+
+
 def _interpolate(pts: list, t: float) -> Optional[float]:
     if not pts: return None
     if t <= pts[0][0]: return float(pts[0][1])
@@ -851,9 +873,9 @@ class MemoryDashboard(QWidget):
             (_HEAP_ALLOC, 'Allocated'), (_HEAP_FREE, 'Free'), (_HEAP_HWM, 'High-WM'),
         ])
 
-        slab_used = [(ts, v) for ts, _, v in trace_data.slab_used_events]
-        slab_free = [(ts, v) for ts, _, v in trace_data.slab_free_events]
-        slab_max  = [(ts, v) for ts, _, v in trace_data.slab_max_events]
+        slab_used = _aggregate_by_slab_idx(trace_data.slab_used_events)
+        slab_free = _aggregate_by_slab_idx(trace_data.slab_free_events)
+        slab_max  = _aggregate_by_slab_idx(trace_data.slab_max_events)
         self._slab_chart.set_data([
             ('Used Blocks', _SLAB_USED, slab_used),
             ('Free Blocks', _SLAB_FREE, slab_free),
@@ -1020,8 +1042,8 @@ class MemoryDashboard(QWidget):
     def _build_dynamic_ram_chart(self, td: TraceData, t_end: float) -> None:
         heap_alloc = [(ts, v) for ts, _, v in td.heap_alloc_events]
         heap_free  = [(ts, v) for ts, _, v in td.heap_free_events]
-        slab_used  = [(ts, v) for ts, _, v in td.slab_used_events]
-        slab_free  = [(ts, v) for ts, _, v in td.slab_free_events]
+        slab_used  = _aggregate_by_slab_idx(td.slab_used_events)
+        slab_free  = _aggregate_by_slab_idx(td.slab_free_events)
         slab_used_map = {ts: v for ts, v in slab_used}
         slab_free_map = {ts: v for ts, v in slab_free}
         # Build a timestamp-keyed lookup for heap_free so that pairing is
@@ -1045,7 +1067,9 @@ class MemoryDashboard(QWidget):
                 s_used = int(_interpolate(slab_used, ts) or 0)
             if ts not in slab_free_map and slab_free:
                 s_free = int(_interpolate(slab_free, ts) or 0)
-            s_used_bytes = s_used * _SLAB_BLK_SZ; s_free_bytes = s_free * _SLAB_BLK_SZ
+            # Capacity-weighted average block size reported by the probe.
+            _blksz = td.average_slab_block_size()
+            s_used_bytes = s_used * _blksz; s_free_bytes = s_free * _blksz
             total = h_used + h_free + s_used_bytes + s_free_bytes
             if total > 0:
                 pct = int((h_used + s_used_bytes) * 100 / total)
@@ -1189,32 +1213,39 @@ class MemoryDashboard(QWidget):
         slab_free_ev = td.slab_free_events
         slab_max_ev  = td.slab_max_events
 
-        # Use _SLAB_BLK_SZ (64) for byte calculations — block_size is not
-        # accessible through the Zephyr v4.3.0 public API.
-        slab_peak    = max((v for _, _, v in slab_used_ev), default=0)
-        slab_free_last = slab_free_ev[-1][2] if slab_free_ev else 0
+        # Capacity-weighted average block size for the aggregate
+        # Peak/Free/Capacity rows, which sum block counts across all
+        # slabs without a per-slab index.
+        _avg_blksz   = td.average_slab_block_size()
+        _slab_used_agg = _aggregate_by_slab_idx(slab_used_ev)
+        _slab_free_agg = _aggregate_by_slab_idx(slab_free_ev)
+        slab_peak    = max((v for _, v in _slab_used_agg), default=0)
+        slab_free_last = _slab_free_agg[-1][1] if _slab_free_agg else 0
         slab_cap     = slab_peak + slab_free_last
         slab_pct     = slab_peak * 100.0 / max(slab_cap, 1)
 
         cat_slab = _SysNode('Memory Slabs')
-        cat_slab.add('Peak used',   f'{slab_peak} blks ({_fmt_bytes(slab_peak * _SLAB_BLK_SZ)})',
+        cat_slab.add('Peak used',   f'{slab_peak} blks ({_fmt_bytes(slab_peak * _avg_blksz)})',
                      f'{slab_pct:.1f}% of capacity',
                      self._status(slab_pct, _TH_SLAB_WARN, _TH_SLAB_CRIT))
-        cat_slab.add('Free (last)', f'{slab_free_last} blks ({_fmt_bytes(slab_free_last * _SLAB_BLK_SZ)})',
+        cat_slab.add('Free (last)', f'{slab_free_last} blks ({_fmt_bytes(slab_free_last * _avg_blksz)})',
                      '', _STATUS_INFO)
-        cat_slab.add('Capacity',    f'{slab_cap} blks ({_fmt_bytes(slab_cap * _SLAB_BLK_SZ)})',
-                     f'{_SLAB_BLK_SZ}B block size', _STATUS_INFO)
+        cat_slab.add('Capacity',    f'{slab_cap} blks ({_fmt_bytes(slab_cap * _avg_blksz)})',
+                     f'~{_avg_blksz}B avg block size', _STATUS_INFO)
         if td.slab_info_events:
             # Show per-slab block count when Tier-2 data is available.
             # perf_slab_info format: arg0 = slab_idx, arg1 = num_blocks (total).
+            # Each slab's real block size is used here since the per-slab
+            # index is known — no averaging needed.
             seen: set = set()
             for _ts, slab_idx, n_blks in td.slab_info_events:
                 if slab_idx in seen:
                     continue
                 seen.add(slab_idx)
+                _slab_blksz = td.slab_block_size(slab_idx)
                 cat_slab.add(f'  Slab {slab_idx}',
-                             f'{n_blks} blks ({_fmt_bytes(n_blks * _SLAB_BLK_SZ)})',
-                             'capacity', _STATUS_INFO)
+                             f'{n_blks} blks ({_fmt_bytes(n_blks * _slab_blksz)})',
+                             f'capacity, {_slab_blksz}B blocks', _STATUS_INFO)
         roots.append(cat_slab)
 
         # ── MMU & Paging ──────────────────────────────────────────────────────
@@ -1222,14 +1253,15 @@ class MemoryDashboard(QWidget):
         mmu_val = f'ON  |  {_fmt_bytes(td.mmu_page_size)} pages' if td.mmu_enabled else 'OFF  |  Flat physical memory'
         cat_mmu.add('MMU', mmu_val, '', _STATUS_OK if td.mmu_enabled else _STATUS_INFO)
         if td.hw_stack_protection:
-            cat_mmu.add('HW stack guard', 'ON', '', _STATUS_OK)
+            cat_mmu.add('HW stack guard', 'ON', 'max possible (not measured)', _STATUS_OK)
         if td.demand_paging_enabled:
             vas = td.vas_size or 0; pas = td.pas_size or 0
             vas_ok = vas <= pas
             cat_mmu.add('Demand paging', 'ON', f'VAS {_fmt_bytes(vas)} / PAS {_fmt_bytes(pas)}',
                         _STATUS_OK if vas_ok else _STATUS_WARN)
             cat_mmu.add('Page faults',   str(td.total_page_faults),
-                        f'{td.free_page_frames}/{td.total_page_frames} frames free',
+                        f'{td.total_page_frames} total frames \u00d7 {_fmt_bytes(td.page_frame_size)} '
+                        f'(free count not available on this platform)',
                         _STATUS_OK if td.total_page_faults == 0 else _STATUS_WARN)
         else:
             cat_mmu.add('Demand paging', 'OFF', '', _STATUS_INFO)
@@ -1305,10 +1337,13 @@ class MemoryDashboard(QWidget):
             names = '  |  '.join(td.thread_name_map.values())
             self._heap_thread_label.setText(f'Active threads ({n_threads}):  {names}')
 
-        peak_slab      = max((v for _, v in slab_used), default=0)
-        last_slab_free = slab_free[-1][1] if slab_free else 0
+        _slab_used_agg = _aggregate_by_slab_idx(td.slab_used_events)
+        _slab_free_agg = _aggregate_by_slab_idx(td.slab_free_events)
+        peak_slab      = max((v for _, v in _slab_used_agg), default=0)
+        last_slab_free = _slab_free_agg[-1][1] if _slab_free_agg else 0
         total_blks     = peak_slab + last_slab_free
+        _blksz = td.average_slab_block_size()
         self._slab_stats_label.setText(
-            f'Peak used: {peak_slab} blks ({_fmt_bytes(peak_slab * _SLAB_BLK_SZ)})  |  Free (last): {last_slab_free} blks')
+            f'Peak used: {peak_slab} blks ({_fmt_bytes(peak_slab * _blksz)})  |  Free (last): {last_slab_free} blks')
         self._slab_config_label.setText(
-            f'Slab config:  {_SLAB_BLK_SZ}B block size  |  {total_blks} total blocks ({_fmt_bytes(total_blks * _SLAB_BLK_SZ)})')
+            f'Slab config:  ~{_blksz}B avg block size  |  {total_blks} total blocks ({_fmt_bytes(total_blks * _blksz)})')

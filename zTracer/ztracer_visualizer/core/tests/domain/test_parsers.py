@@ -196,10 +196,10 @@ class TestViewportQuery(unittest.TestCase):
 
     def _make_trace_data(self) -> TraceData:
         segs = [
-            Segment(0.0, 0.1, 0, 0, 0, 'main', '#58a6ff', True),
-            Segment(0.1, 0.3, 0, 1, 0, 'sensor', '#3fb950', True),
-            Segment(0.3, 0.6, 0, 0, 0, 'main', '#58a6ff', True),
-            Segment(0.6, 1.0, 1, 2, 0, 'idle', '#8b949e', True),
+            Segment(0.0, 0.1, 0, 0, 'main', '#58a6ff', True),
+            Segment(0.1, 0.3, 0, 1, 'sensor', '#3fb950', True),
+            Segment(0.3, 0.6, 0, 0, 'main', '#58a6ff', True),
+            Segment(0.6, 1.0, 1, 2, 'idle', '#8b949e', True),
         ]
         return TraceData(segments=segs, total_duration=1.0)
 
@@ -227,6 +227,60 @@ class TestViewportQuery(unittest.TestCase):
         result = td.query_segments_in_range(0.05, 0.05)
         # Should find the segment at t=0.05 (first segment [0.0, 0.1])
         self.assertGreater(len(result), 0)
+
+
+# ── Slab block size tests (item 3.5 fix) ──────────────────────────────────────
+
+class TestSlabBlockSize(unittest.TestCase):
+    """Tests for TraceData.slab_block_size() / average_slab_block_size(),
+    which fix the previous hard-coded 64-byte block-size assumption by
+    reading the real per-slab block size emitted via perf_slab_blksz."""
+
+    def test_slab_block_size_fallback_without_events(self):
+        td = TraceData(events={})
+        self.assertEqual(td.slab_block_size(0), 64)
+
+    def test_average_slab_block_size_fallback_without_events(self):
+        td = TraceData(events={})
+        self.assertEqual(td.average_slab_block_size(), 64)
+
+    def test_slab_block_size_uses_real_value(self):
+        td = TraceData(events={
+            'perf_slab_blksz': [(0.0, 0, 32), (0.0, 1, 128)],
+        })
+        self.assertEqual(td.slab_block_size(0), 32)
+        self.assertEqual(td.slab_block_size(1), 128)
+
+    def test_slab_block_size_unknown_slab_falls_back_to_64(self):
+        td = TraceData(events={
+            'perf_slab_blksz': [(0.0, 0, 32)],
+        })
+        self.assertEqual(td.slab_block_size(5), 64)
+
+    def test_average_slab_block_size_single_slab(self):
+        td = TraceData(events={
+            'perf_slab_blksz': [(0.0, 0, 48)],
+            'perf_slab_info':  [(0.0, 0, 10)],
+        })
+        self.assertEqual(td.average_slab_block_size(), 48)
+
+    def test_average_slab_block_size_weighted_by_capacity(self):
+        # Slab 0: 32B blocks, 10 total capacity -> 320 bytes
+        # Slab 1: 128B blocks, 2 total capacity -> 256 bytes
+        # Weighted avg = (320 + 256) / (10 + 2) = 48
+        td = TraceData(events={
+            'perf_slab_blksz': [(0.0, 0, 32), (0.0, 1, 128)],
+            'perf_slab_info':  [(0.0, 0, 10), (0.0, 1, 2)],
+        })
+        self.assertEqual(td.average_slab_block_size(), 48)
+
+    def test_average_slab_block_size_uses_latest_values(self):
+        # Later events for the same slab_idx overwrite earlier ones.
+        td = TraceData(events={
+            'perf_slab_blksz': [(0.0, 0, 32), (1.0, 0, 64)],
+            'perf_slab_info':  [(0.0, 0, 10), (1.0, 0, 10)],
+        })
+        self.assertEqual(td.average_slab_block_size(), 64)
 
 
 # ── Layout state tests ────────────────────────────────────────────────────────

@@ -11,8 +11,8 @@ same timeline, thread states, memory dashboard, and heap profiler —
 but driven by a real-time CTF stream instead of a static trace file.
 
 Usage:
-    python ztracer_visualizer/ztracer_analyzer/live/main.py --ctf ctf/
-    python ztracer_visualizer/ztracer_analyzer/live/main.py --ctf ctf/ --interval 2.0
+    python ztracer_visualizer/live/main.py --ctf ctf/
+    python ztracer_visualizer/live/main.py --ctf ctf/ --interval 2.0
 
 Prerequisites:
     pip install PySide6 pyelftools
@@ -25,6 +25,7 @@ Viewport modes (controlled via the toolbar):
 
 import sys
 import os
+import signal
 import argparse
 import logging
 from pathlib import Path
@@ -121,6 +122,10 @@ def main() -> int:
     app.setApplicationName('zTracer Live Dashboard')
     app.setOrganizationName('Qualcomm')
 
+    # Qt's event loop swallows KeyboardInterrupt inside QTimer callbacks;
+    # route SIGINT through app.quit() for a clean exit on Ctrl+C.
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+
     # Create the shared MainWindow in live mode:
     #   - EventsGrid omitted (no per-tick table overhead)
     #   - RangeSelectionSection omitted from TimelineCanvas
@@ -142,7 +147,10 @@ def main() -> int:
     # Start streaming — first poll fires immediately
     provider.start()
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        provider.stop()
 
 
 if __name__ == '__main__':

@@ -32,8 +32,13 @@
  * -finstrument-functions will trigger these hooks.  The probe itself and the
  * Zephyr kernel are never instrumented.
  *
- *   CONFIG_ZTRACER_FN_TRACE_OFF  (default) — hooks compiled in but never called
- *   CONFIG_ZTRACER_FN_TRACE_APP  (Tier 1)  — dummy_apps/ only
+ *   CONFIG_ZTRACER_FN_TRACE_OFF  (default) — these hooks are always compiled
+ *                                             in (this file is unconditional),
+ *                                             but no source file is compiled
+ *                                             with -finstrument-functions, so
+ *                                             GCC never inserts calls to them.
+ *   CONFIG_ZTRACER_FN_TRACE_APP  (Tier 1)  — dummy_network.c only (see
+ *                                             dummy_apps/CMakeLists.txt)
  *   CONFIG_ZTRACER_FN_TRACE_ALL  (Tier 2)  — all app code, QEMU/PTY only
  */
 
@@ -51,6 +56,14 @@ void __attribute__((no_instrument_function))
 __cyg_profile_func_enter(void *this_fn, void *call_site)
 {
 	ARG_UNUSED(call_site);
+
+	/* Pre-kernel guard (adopted from ztracer_probe_wasp): k_current_get()
+	 * is invalid before the scheduler starts, and tracing calls before
+	 * CTF init can crash on some targets. */
+	if (k_is_pre_kernel()) {
+		return;
+	}
+
 	sys_trace_named_event("perf_fn_enter",
 		(uint32_t)(uintptr_t)this_fn,
 		(uint32_t)(uintptr_t)k_current_get());
@@ -69,6 +82,12 @@ void __attribute__((no_instrument_function))
 __cyg_profile_func_exit(void *this_fn, void *call_site)
 {
 	ARG_UNUSED(call_site);
+
+	/* Pre-kernel guard: same reason as the entry hook. */
+	if (k_is_pre_kernel()) {
+		return;
+	}
+
 	sys_trace_named_event("perf_fn_exit",
 		(uint32_t)(uintptr_t)this_fn,
 		(uint32_t)(uintptr_t)k_current_get());

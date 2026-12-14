@@ -4,8 +4,9 @@
 @file symbols.py
 @brief Domain models for ELF symbol resolution.
 
-Defines Frame, SourceLocation, and AllocRecord — the entities used by the
-heap profiler and call-stack symbolication pipeline.
+Defines Frame and AllocRecord — the entities used by the heap profiler and
+call-stack symbolication pipeline.  (There is no separate SourceLocation
+class; source file/line are plain fields on Frame.)
 """
 
 from __future__ import annotations

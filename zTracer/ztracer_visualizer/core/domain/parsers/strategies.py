@@ -240,7 +240,6 @@ def _build_raw_segments(
 def _build_thread_name_map(
     thread_cpu_events:  list,
     trace_names:        Optional[dict] = None,
-    thread_prio_events: Optional[list] = None,
 ) -> dict:
     if trace_names is None:
         trace_names = {}
@@ -305,7 +304,6 @@ def build_trace_data(path: str, events: dict) -> TraceData:
     total_duration = max(all_ts) if all_ts else 1.0
 
     trace_names    = events.get('_thread_names', {})
-    thread_prio    = events.get('perf_thread_prio', [])
     tid_map_events = events.get('perf_tid_map', [])
 
     tid_to_idx: dict = {}
@@ -313,7 +311,8 @@ def build_trace_data(path: str, events: dict) -> TraceData:
         tid_to_idx[tid_32] = idx
 
     # ── Dynamic fallback: assign indices to threads not covered by perf_tid_map ──
-    # Under CONFIG_TRACING_ASYNC, the probe monitor thread (priority 10) may be
+    # Under CONFIG_TRACING_ASYNC, the probe monitor thread (priority
+    # CONFIG_ZTRACER_PROBE_MOD_MONITOR_PRIO, default 2) may be
     # starved by high-priority application threads during short captures (< 30 s),
     # causing perf_tid_map events to be missing for some or all threads.
     #
@@ -349,6 +348,19 @@ def build_trace_data(path: str, events: dict) -> TraceData:
                 trace_names[_next_dynamic_idx] = _native_tid_to_name[_raw_tid]
             _next_dynamic_idx += 1
 
+    # ── Native priority fallback ───────────────────────────────────────────
+    # thread_switched_in/out carry the thread's scheduler priority directly
+    # alongside cpu_id.  Map it through tid_to_idx so DetailsPanel can show
+    # a Priority value even for threads that have no matching
+    # perf_thread_prio event (e.g. threads indexed only via native context
+    # switches, or threads that ran before the probe's first poll).
+    _native_tid_to_prio = events.get('_native_tid_to_prio', {})
+    thread_prio_map: Dict[int, int] = {}
+    for _raw_tid, _prio in _native_tid_to_prio.items():
+        _tidx = tid_to_idx.get(_raw_tid)
+        if _tidx is not None:
+            thread_prio_map[_tidx] = _prio
+
     native_has_cpu = (
         any(e[2] >= 0 for e in native_in)
         and any(e[2] >= 0 for e in native_out)
@@ -362,7 +374,7 @@ def build_trace_data(path: str, events: dict) -> TraceData:
         # Strategy 1: Best path
         cpu_segs, thread_segs = _build_native_segments(
             native_in, native_out, tid_to_idx, total_duration, n_cpus)
-        thread_name_map = _build_thread_name_map(thread_cpu, trace_names, thread_prio)
+        thread_name_map = _build_thread_name_map(thread_cpu, trace_names)
 
     elif native_in and native_out and native_has_cpu:
         # Strategy 2: Probe disabled, native events with CPU ID
@@ -374,13 +386,13 @@ def build_trace_data(path: str, events: dict) -> TraceData:
     elif thread_cpu:
         # Strategy 3: Polled perf_thread_cpu fallback
         cpu_segs, thread_segs = _build_raw_segments(thread_cpu, total_duration)
-        thread_name_map = _build_thread_name_map(thread_cpu, trace_names, thread_prio)
+        thread_name_map = _build_thread_name_map(thread_cpu, trace_names)
 
     elif native_in and native_out and tid_map_events:
         # Strategy 4: Legacy native + probe TID map, no CPU ID
         cpu_segs, thread_segs = _build_native_segments(
             native_in, native_out, tid_to_idx, total_duration, n_cpus)
-        thread_name_map = _build_thread_name_map(thread_cpu, trace_names, thread_prio)
+        thread_name_map = _build_thread_name_map(thread_cpu, trace_names)
 
     elif native_in and native_out:
         # Strategy 5: Legacy native without probe, no CPU ID
@@ -407,7 +419,6 @@ def build_trace_data(path: str, events: dict) -> TraceData:
                 end_time=start + dur,
                 core_id=cpu_id,
                 thread_idx=tidx,
-                priority=0,
                 label=label,
                 color=thread_color(tidx),
                 is_cpu_row=True,
@@ -415,6 +426,10 @@ def build_trace_data(path: str, events: dict) -> TraceData:
 
     # Sort by start_time for binary-search viewport queries
     segments.sort(key=lambda s: s.start_time)
+
+    # Expose the native-priority fallback map so TraceData.thread_latest_prio()
+    # can use it for threads with no perf_thread_prio event.
+    events['_thread_prios'] = thread_prio_map
 
     return TraceData(
         path=path,

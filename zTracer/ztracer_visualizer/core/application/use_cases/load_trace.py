@@ -29,10 +29,16 @@ class TraceLoadError(RuntimeError):
 
 def load_trace(path: str) -> TraceData:
     """
-    Parse a babeltrace2-decoded trace file and return a structured TraceData.
+    Parse a decoded trace.txt file and return a structured TraceData.
+
+    The trace.txt may have been produced by either the pure-Python CTF
+    decoder (core.infrastructure.ctf_decoder, the default path used by
+    post_process/main.py for ztrace/ folders) or by the legacy babeltrace2
+    CLI (--file/positional trace.txt mode) — both produce the same line
+    format consumed by line_tokenizer.
 
     Raises:
-        TraceLoadError: If the file cannot be read or contains no scheduling events.
+        TraceLoadError: If the file cannot be read or contains no usable events.
     """
     if not Path(path).is_file():
         raise TraceLoadError(f'File not found: {path}')
@@ -51,12 +57,12 @@ def load_trace(path: str) -> TraceData:
         raise TraceLoadError(
             f'No thread scheduling events found in:\n{path}\n\n'
             'The trace file appears to be empty or not a valid\n'
-            'babeltrace2-decoded trace.\n\n'
+            'decoded CTF trace.\n\n'
             'Expected at least one of:\n'
             '  • perf_thread_cpu  (probe enabled)\n'
             '  • thread_switched_in/out  (native Zephyr CTF events)\n\n'
-            'Ensure CTF tracing is enabled and the trace was\n'
-            'decoded with babeltrace2.'
+            'Ensure CTF tracing is enabled and the trace was decoded\n'
+            '(via the ztrace/ folder auto-decode path, or babeltrace2).'
         )
 
     # Step 3: Build the structured TraceData domain model

@@ -72,7 +72,7 @@ CONFIG_TRACING_CTF=y
 
 # zTracer probe
 CONFIG_ZTRACER_PROBE_MOD_ENABLED=y
-CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS=1000   # Sampling period (ms)
+CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS=1000   # Sampling period (ms)
 
 # SMP configuration
 CONFIG_MP_MAX_NUM_CPUS=2                  # Number of CPU cores
@@ -108,13 +108,10 @@ ztracer_probe/
 | Option | Default | Description |
 |--------|---------|-------------|
 | `CONFIG_ZTRACER_PROBE_MOD_ENABLED` | `n` | Enable the zTracer probe service |
-| `CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS` | `1000` | Sampling period in milliseconds |
 | `CONFIG_ZTRACER_PROBE_MOD_WARMUP_MS` | `500` | Warmup delay before first sample |
-| `CONFIG_ZTRACER_PROBE_MOD_SAMPLER_ITERS` | `4` | Iterations per sampling cycle |
 | `CONFIG_ZTRACER_PROBE_MOD_STACK_SIZE` | `2048` | Probe thread stack size |
-| `CONFIG_ZTRACER_PROBE_MOD_PRIO` | `3` | Probe monitor thread priority |
-| `CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO` | `10` | CPU load monitor thread priority |
-| `CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` | `1000` | CPU load sampling interval |
+| `CONFIG_ZTRACER_PROBE_MOD_MONITOR_PRIO` | `10` | Probe monitor thread priority (applies to all `perf_*` events) |
+| `CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS` | `1000` | Probe sampling interval (applies to all polled `perf_*` events) |
 | `CONFIG_ZTRACER_FN_TRACE_OFF` | default | Function tracing disabled (Tier 0) |
 | `CONFIG_ZTRACER_FN_TRACE_APP` | — | Instrument one source file only (Tier 1) |
 | `CONFIG_ZTRACER_FN_TRACE_ALL` | — | Instrument all app code except kernel (Tier 2, QEMU/PTY only) |
@@ -160,7 +157,7 @@ ztracer_visualizer/
 ## 3.5 core/domain/ — Domain Layer
 
 **Rule:** Pure Python. No PySide6, no subprocess, no file I/O, no infrastructure imports.
-**Test coverage:** 120 unit tests across 5 domain test files.
+**Test coverage:** 153 unit tests across 6 domain test files (see §3.9).
 
 ```
 core/domain/
@@ -249,6 +246,7 @@ regardless of trace file size (1–5 GB).
 | `perf_cs_thread` | `list` | `[(ts, thread_idx, depth, pc), ...]` |
 | `_thread_names` | `dict` | `{thread_idx: name_str}` |
 | `_native_tid_to_name` | `dict` | `{tid_32: name_str}` |
+| `_native_tid_to_prio` | `dict` | `{tid_32: prio}` — from native `thread_switched_in/out` `prio` field |
 | `_alloc_callstacks` | `dict` | `{seq: {'ts', 'tid', 'size', 'frames'}}` |
 | `perf_fn_enter` | `list` | `[(ts, addr_lo32, tid_lo32), ...]` |
 | `perf_fn_exit` | `list` | `[(ts, addr_lo32, tid_lo32), ...]` |
@@ -444,7 +442,7 @@ else in the presentation layer.
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `NUM_CPUS` | `2` | Number of CPU cores (must match `CONFIG_MP_MAX_NUM_CPUS` and `strategies.py`) |
+| `NUM_CPUS` | `2` | UI default only (initial widget sizing before trace load); actual CPU count is auto-detected from the trace via `_detect_n_cpus()` and stored in `TraceData.n_cpus` (see §3.5) |
 | `CPU_COLORS` | `['#58a6ff', '#3fb950', '#e3b341', '#f85149']` | Per-core colors (blue, green, yellow, red) |
 | `BG_DARK` | `'#1e222b'` | Main canvas background |
 | `BG_PANEL` | `'#16181d'` | Side docks and panels |
@@ -491,7 +489,7 @@ core/tests/
 ├── __init__.py
 ├── domain/
 │   ├── __init__.py
-│   ├── test_parsers.py           ← 23 tests: tokenizer, strategies, viewport query
+│   ├── test_parsers.py           ← 30 tests: tokenizer, strategies, viewport query, slab block size
 │   ├── test_analytics.py         ← 15 tests: ExecutionProfiler, HeapReplayer
 │   ├── test_thread_state.py      ← 24 tests: state machine, segment invariants
 │   ├── test_call_chain_ledger.py ← 27 tests: CallChainLedger, cross-chain frees, ledger nodes
@@ -502,11 +500,11 @@ core/tests/
     └── test_layout_manager.py    ← 17 tests: LayoutManager, LayoutStoreAdapter
 ```
 
-**Total: 163 tests. All must pass before any PR.**
+**Total: 170 tests. All must pass before any PR.**
 
 | Test File | Tests | Coverage |
 |-----------|-------|----------|
-| `test_parsers.py` | 23 | Timestamp parsing, tokenizer, all 6 strategies, viewport query, layout state |
+| `test_parsers.py` | 30 | Timestamp parsing, tokenizer, all 6 strategies, viewport query, layout state, slab block size |
 | `test_analytics.py` | 15 | `ExecutionProfiler.hot_functions`, `HeapReplayer.build_timeline`, edge cases |
 | `test_thread_state.py` | 24 | State machine rules, `StateSegment` invariants, blocking event handling |
 | `test_call_chain_ledger.py` | 27 | `CallChainLedger` build, cross-chain free attribution, `LedgerNode` accounting |
@@ -575,14 +573,14 @@ scenario selectors — see **[`dummy_apps/README.md`](../dummy_apps/README.md)**
 
 | Change | Files to Modify | Tests to Run |
 |--------|----------------|--------------|
-| Add a new CPU core | `dark_theme.py` (NUM_CPUS), `prj.conf` (CONFIG_MP_MAX_NUM_CPUS) | All 163 tests |
+| Add a new CPU core | `dark_theme.py` (NUM_CPUS), `prj.conf` (CONFIG_MP_MAX_NUM_CPUS) | All 170 tests |
 | Add a new probe event | `line_tokenizer.py`, `trace.py` (accessor), `memory_dashboard.py` or relevant widget | `test_parsers.py` |
 | Add a new blocking event | `thread_state.py` (BLOCKING_EVENTS + BLOCKING_EVENT_STATE) | `test_thread_state.py` |
 | Add a new thread state lane | `thread_state_viewmodel.py` (MAX_SLOTS), `thread_state_canvas.py` | `test_thread_state.py` |
 | Change thread colors | `trace.py` (`thread_color()`) only | `test_parsers.py` |
 | Add a new timeline section | `timeline_canvas.py` (new `_TimelineSection` subclass) | Manual UI test |
 | Add a new memory metric | `trace.py` (property), `memory_dashboard.py` (`_refresh_*`) | `test_analytics.py` |
-| Change sampling period | `prj.conf` (`CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS`) | Firmware rebuild |
+| Change sampling period | `prj.conf` (`CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS`) | Firmware rebuild |
 | Change function-trace target file | `dummy_apps/CMakeLists.txt` (change `_NET_SRC` path and `CONFIG_DUMMY_*_ENABLED` condition) | Firmware rebuild |
 
 ### 3.11.3 Files That Must Never Be Modified
@@ -597,7 +595,8 @@ scenario selectors — see **[`dummy_apps/README.md`](../dummy_apps/README.md)**
 
 ```
 Domain     → imports nothing from Application, Infrastructure, or Presentation
-Application → imports from Domain only
+Application → imports from Domain and Infrastructure (e.g. live_provider.py
+              imports CtfStreamListener)
 Infrastructure → imports from Domain and Application
 Presentation → imports from Domain and Application (not Infrastructure, with one exception)
 

@@ -25,6 +25,10 @@
 
 ## 1. Overview
 
+> **Available in both modes.** All 4 quadrants and the System Overview panel
+> are fully functional in both Post-Process and Live Streaming Mode — see
+> `docs/02-system-architecture.md` §2.7.3.
+
 The Memory Dashboard is a 4-panel widget that provides a comprehensive view of memory
 utilization across the entire Zephyr RTOS trace. It is a full port of the legacy
 `memory_widget.py` with clean-architecture compatibility.
@@ -53,8 +57,9 @@ utilization across the entire Zephyr RTOS trace. It is a full port of the legacy
 ## 2. Probe-Side Data Collection
 
 All Memory Dashboard data is emitted by `ztracer_probe_mod.c` every
-`CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS` (default 1000 ms), except
-per-thread heap events which are pushed on every `k_malloc` / `k_free` call.
+`CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS` (default 1000 ms) — the probe's single
+shared sampling interval for all polled `perf_*` events, except per-thread
+heap events which are pushed on every `k_malloc` / `k_free` call.
 
 ### 2.1 Events
 
@@ -68,6 +73,7 @@ per-thread heap events which are pushed on every `k_malloc` / `k_free` call.
 | `perf_slab_free` | slab_idx | free blocks | Poll | `k_mem_slab_num_free_get()` |
 | `perf_slab_max` | slab_idx | peak blocks | Poll | `k_mem_slab_max_used_get()` |
 | `perf_slab_info` | slab_idx | num_blocks total | Poll | `used + free` |
+| `perf_slab_blksz` | slab_idx | block_size bytes | Poll | `slab->info.block_size` |
 | `perf_stack_alloc` | thread_idx | allocated bytes | Poll | `stack_info.size` |
 | `perf_thread_stack` | thread_idx | HWM bytes | Poll | `k_thread_stack_space_get()` |
 | `perf_phys_ram` | static used | static free | Poll | linker `_end`, `__text_region_start` |
@@ -95,9 +101,11 @@ if (sys_heap_runtime_stats_get(&_system_heap, &heap) == 0) {
 STRUCT_SECTION_FOREACH(k_mem_slab, slab) {
         uint32_t used  = k_mem_slab_num_used_get(slab);
         uint32_t free  = k_mem_slab_num_free_get(slab);
+        uint32_t blksz = (uint32_t)slab->info.block_size;
         emit("perf_slab_used", slab_idx, used);
         emit("perf_slab_free", slab_idx, free);
         emit("perf_slab_info", slab_idx, used + free);   /* total capacity */
+        emit("perf_slab_blksz", slab_idx, blksz);        /* real block size */
         slab_idx++;
 }
 ```
@@ -119,9 +127,10 @@ if (k_thread_stack_space_get(tid, &unused) == 0) {
   the GCC/LD `--wrap` linker mechanism — zero application code changes required.
 - **Stack HWM:** `k_thread_stack_space_get()` uses the stack fill pattern to compute
   unused space. The result is a high-watermark, not an instantaneous stack pointer sample.
-- **`block_size` not available:** `struct k_mem_slab` does not expose `block_size` through
-  the Zephyr v4.3.0 public API. The visualizer uses a hardcoded 64 B default for byte
-  conversion. `perf_slab_info` provides the exact block count instead.
+- **Slab `block_size`:** The probe emits each slab's real `block_size` via `perf_slab_blksz`
+  (read directly from `slab->info.block_size`). The visualizer uses this for per-slab byte
+  conversion, falling back to a 64 B default only for older traces captured before this
+  event existed.
 - **Non-XIP binary size:** `perf_rom_image.arg0` is the `.text + .rodata` size in RAM —
   not Flash consumption. Flash is not used at runtime in non-XIP builds.
 
@@ -156,8 +165,8 @@ MainWindow
     │   └── [1,1] Quadrant D: Dynamic RAM %
     │       ├── _ChartWidget (heap+slab combined)
     │       └── _VertLegend
-    └── System Overview Panel (QScrollArea)
-        └── Bright-text metric cards
+    └── System Overview Panel (QTreeView, collapsible categories)
+        └── Bright-text metric rows
 ```
 
 **Key source files:**
@@ -360,13 +369,20 @@ def slab_max_events(self) -> List[tuple]:
 - **Free blocks reaching 0** → next slab allocation will fail.
 - **Sudden drop in Free blocks** → burst of kernel object creation.
 
-### 5.5 Default Block Size Assumption
+### 5.5 Block Size Resolution
 
 ```python
-_SLAB_BLK_SZ = 64   # bytes — assumed default slab block size for byte conversion
+# core/domain/models/trace.py
+def slab_block_size(self, slab_idx: int) -> int:
+    """Real per-slab block size from perf_slab_blksz; falls back to 64."""
+
+def average_slab_block_size(self) -> int:
+    """Capacity-weighted average across all slabs, for aggregate charts."""
 ```
 
-This is a display-only constant used for approximate byte conversion in tooltips.
+The visualizer reads the probe-reported `block_size` per slab via `perf_slab_blksz`
+instead of assuming a fixed size. A 64 B fallback is used only for traces captured
+before this event existed.
 
 ---
 
@@ -508,6 +524,9 @@ def hw_stack_protection(self) -> bool:
 
 @property
 def guard_band_total(self) -> int:
+    # Theoretical maximum (page_size x ZT_MAX_THREADS) — NOT a runtime
+    # measurement.  Zephyr's public API does not expose actual per-thread
+    # guard-band usage.
     ev = self.guard_band_events
     if ev and ev[-1][1] > 0:
         return ev[-1][1] * ev[-1][2]
@@ -705,7 +724,7 @@ heap allocation data:
 | `_PR` | `12` | Right padding |
 | `_PT` | `24` | Top padding |
 | `_PB` | `30` | Bottom padding (X-axis label height) |
-| `_SLAB_BLK_SZ` | `64` | Assumed slab block size for byte conversion |
+| `_SLAB_BLK_SZ` | `64` | Fallback slab block size, used only when a trace has no `perf_slab_blksz` events (see §5.5) |
 
 ### 11.3 Probe Events Required
 
@@ -727,8 +746,10 @@ heap allocation data:
 2. Enable all threads in the selector.
 3. Find threads where the stack usage line is close to the allocated size.
 4. Use `thread_stack_at_ts(tid, ts)` to check stack usage at a specific moment.
-5. If `hw_stack_protection = True` (System Overview), a guard band violation would have
-   triggered a fault.
+5. If `hw_stack_protection = True` (System Overview), the guard-band feature is compiled
+   in and a violation would have triggered a fault. Note: `guard_band_total` is a
+   theoretical maximum (`page_size x ZT_MAX_THREADS`), not a runtime measurement — Zephyr's
+   public API does not expose actual per-thread guard-band usage.
 
 ### 12.2 Thread-Attributed Memory Leak
 
@@ -774,7 +795,7 @@ heap allocation data:
 **Cause:** The trace does not contain `perf_thread_stack` events.
 
 **Fix:** Ensure `CONFIG_INIT_STACKS=y` and `CONFIG_ZTRACER_PROBE_MOD_ENABLED=y` in `prj.conf`.
-The probe must run for at least one sampling period (default 2000 ms).
+The probe must run for at least one sampling period (default 1000 ms).
 
 ### 13.2 Quadrant B Shows No Heap Data
 

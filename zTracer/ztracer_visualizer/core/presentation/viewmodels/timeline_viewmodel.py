@@ -123,6 +123,8 @@ class TimelineViewModel(QObject):
                 t_end   = total
         self._t_start = t_start
         self._t_end   = t_end
+        # Manual zoom/pan disables Follow-Live.
+        self.on_user_interaction()
         self.viewport_changed.emit(self._t_start, self._t_end)
 
     # ── Navigation ────────────────────────────────────────────────────────────
@@ -328,6 +330,8 @@ class TimelineViewModel(QObject):
             self._live_paused = False
             self.live_paused_changed.emit(False)
         self.follow_live_changed.emit(active)
+        if active and self._trace_data is not None:
+            self.advance_live_viewport(self._trace_data.total_duration)
 
     def set_live_paused(self, paused: bool) -> None:
         """
@@ -335,11 +339,17 @@ class TimelineViewModel(QObject):
 
         Called by the 'Pause' toolbar button in live/main.py.
         When paused, the viewport is frozen but events continue buffering.
+        Unpausing resumes Follow-Live.
         """
         if self._live_paused == paused:
             return
         self._live_paused = paused
+        if paused and self._follow_live:
+            self._follow_live = False
+            self.follow_live_changed.emit(False)
         self.live_paused_changed.emit(paused)
+        if not paused:
+            self.set_follow_live(True)
 
     def advance_live_viewport(self, max_ts: float) -> None:
         """

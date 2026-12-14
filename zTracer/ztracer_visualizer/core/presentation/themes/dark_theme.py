@@ -40,12 +40,14 @@ GRID_COLOR = '#252930'   # Timeline grid lines
 # ── CPU lane colors ───────────────────────────────────────────────────────────
 CPU_COLORS = ['#58a6ff', '#3fb950', '#e3b341', '#f85149']
 
-# ── Thread color — canonical implementation lives in domain.models.trace ─────
-# Imported here so all presentation widgets resolve thread colors through the
-# same golden-angle HSL generator used by the parser (strategies.py).
-# This guarantees that CPU lane blocks and thread legend swatches always
-# display the exact same color for any given thread index.
-from core.domain.models.trace import thread_color  # noqa: E402
+# ── Thread color / time formatter — canonical implementations live in
+# domain.models.trace. Imported here so all presentation widgets resolve
+# thread colors and durations through the same functions used by the domain
+# layer (strategies.py, call_timeline.py). This guarantees that CPU lane
+# blocks and thread legend swatches always display the exact same color for
+# any given thread index, and that time strings are formatted identically
+# everywhere.
+from core.domain.models.trace import thread_color, fmt_time  # noqa: E402
 
 # Pre-computed palette for the first 50 thread indices
 THREAD_COLORS = [thread_color(i) for i in range(50)]
@@ -234,16 +236,7 @@ QHeaderView::section {{
 """
 
 # ── Utility formatters ────────────────────────────────────────────────────────
-
-def fmt_time(t: float) -> str:
-    """Format a time value in seconds to a human-readable string."""
-    if t >= 1.0:
-        return f'{t:.3f}s'
-    if t >= 1e-3:
-        return f'{t * 1e3:.2f}ms'
-    if t >= 1e-6:
-        return f'{t * 1e6:.1f}µs'
-    return f'{t * 1e9:.0f}ns'
+# fmt_time is imported above from core.domain.models.trace (canonical impl).
 
 
 def fmt_bytes(b: Optional[int]) -> str:

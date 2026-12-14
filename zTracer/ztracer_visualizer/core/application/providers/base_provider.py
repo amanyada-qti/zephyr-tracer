@@ -5,8 +5,13 @@
 @brief Abstract TraceProvider base class for the unified zTracer architecture.
 
 Both AnalyzerProvider (offline) and LiveProvider (streaming) implement this
-interface. The presentation layer (MainWindow, ViewModels) depends only on
-this abstraction — it never imports a concrete provider directly.
+interface. MainWindow and the ViewModels interact with providers only
+through this abstraction (TraceProvider), never referencing a concrete
+provider class.  A concrete provider is still imported and instantiated once,
+by the entry-point script that selects the mode (post_process/main.py uses
+the file-loading path directly; live/main.py constructs a LiveProvider and
+passes it to MainWindow.connect_provider()) — that composition-root wiring is
+expected and does not violate the abstraction.
 
 Signal contract:
   trace_initialized(TraceData)

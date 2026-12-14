@@ -100,6 +100,20 @@ class DetailsPanel(QWidget):
         self._trace_data = trace_data
         self._clear()
 
+    def update_live_trace(self, trace_data: TraceData) -> None:
+        """
+        Refresh with a new live-mode TraceData snapshot without clearing the
+        current selection.  Called on every LiveProvider tick so Util%,
+        migrations, CPU load, exec/total cycles, and trace metadata stay
+        current for the currently-selected segment.
+        """
+        self._trace_data = trace_data
+        if not self.isVisible():
+            return
+        seg = self._vm.selected_segment
+        if seg is not None:
+            self._render(seg)
+
     # ── Signal handler ────────────────────────────────────────────────────────
 
     def _on_segment_selected(self, seg: Optional[Segment]) -> None:

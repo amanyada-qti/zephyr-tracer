@@ -163,14 +163,14 @@ Hello World! qemu_cortex_a53
 ### 2.9 Step 9 — Set Up zTracer
 
 ```bash
-# Install zTracer Python dependencies
-pip install -r zTracer/ztracer_visualizer/requirements.txt
-
 # Clone the zTracer repository
-git clone git@github.com:qualcomm/Zephyr-Tracer.git
+git clone https://github.com/qualcomm-zephyr/zephyr-tracer.git
 
 # Copy zTracer and dummy_apps into the workspace
-cp -r Zephyr-Tracer/zTracer Zephyr-Tracer/dummy_apps ./
+cp -r zephyr-tracer/zTracer zephyr-tracer/dummy_apps ./
+
+# Install zTracer Python dependencies (now that zTracer/ exists)
+pip install -r zTracer/ztracer_visualizer/requirements.txt
 
 # Apply the CTF patch to Zephyr
 git -C "$ZEPHYR_WORKSPACE/zephyr" apply "$ZEPHYR_WORKSPACE/zTracer/zephyr_patches/ztracer_ctf_changes.patch"
@@ -242,7 +242,11 @@ CONFIG_TRACING_CTF=y
 
 # zTracer probe
 CONFIG_ZTRACER_PROBE_MOD_ENABLED=y
-CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS=1000   # Sampling period (ms)
+CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS=1000   # Sampling period (ms)
+
+# Async tracing (required for function tracing; see §8.3)
+CONFIG_TRACING_ASYNC=y
+CONFIG_TRACING_BUFFER_SIZE=4096
 
 # SMP
 CONFIG_MP_MAX_NUM_CPUS=2
@@ -255,7 +259,7 @@ CONFIG_FRAME_POINTER=y                    # Heap profiler + call-stack sampling
 
 To change the sampling period (e.g., to 2000 ms for lower overhead):
 ```kconfig
-CONFIG_ZTRACER_PROBE_MOD_PERIOD_MS=2000
+CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS=2000
 ```
 
 Then rebuild: `west build -p always . -- -DQEMU_PTY=y`
@@ -292,7 +296,11 @@ cat /dev/pts/XX > ctf/channel0_0
 > After starting `cat /dev/pts/XX > ctf/channel0_0`, the terminal will appear to hang —
 > this is normal. Trace recording is active. Press `Ctrl+C` when you have captured enough data.
 
-### 4.2 Decode the Trace
+### 4.2 Decode the Trace (Optional)
+
+The visualizer decodes `ctf/` directly in-process (see §5.1) — this manual
+`babeltrace2` step is only needed for scripted use or to inspect the decoded
+text yourself.
 
 ```bash
 babeltrace2 ctf/ > trace.txt
@@ -321,7 +329,12 @@ cd zTracer
 # Basic launch (opens file dialog to select trace)
 python ztracer_visualizer/post_process/main.py
 
-# Launch with a specific trace file
+# Launch directly with a ctf/ capture directory — decoded in-process via
+# ctf_decoder, no babeltrace2 required; an *.elf in the same folder is
+# auto-detected for symbol resolution
+python ztracer_visualizer/post_process/main.py ctf/
+
+# Launch with a specific pre-decoded trace file
 python ztracer_visualizer/post_process/main.py trace.txt
 
 # Launch with trace file and ELF for symbol resolution
@@ -341,7 +354,18 @@ python ztracer_visualizer/live/main.py --ctf ctf/ --interval 2.0
 
 **Arguments:**
 - `--ctf ctf/` — path to the CTF directory (must contain `metadata` and `channel0_0`)
-- `--interval 2.0` — polling interval in seconds (default: 2.0)
+- `--interval 2.0` / `-i 2.0` — polling interval in seconds (default: 2.0, minimum: 0.5)
+- `--trace-txt PATH` / `-t PATH` — save the decoded text to `PATH` on every refresh (optional)
+- `--debug` — enable debug logging
+
+**Decoding:** Live mode decodes `ctf/channel0_0` in-process via the same
+pure-Python `ctf_decoder` used by Post-Process mode — `babeltrace2` is **not**
+required in the common case. It is used only as an automatic fallback if the
+pure-Python decode fails once (e.g. an unsupported multi-stream CTF layout).
+
+**Not available in Live mode:** Events Grid, Range Selection, the Thread
+State Timeline, and the Heap Profiler window — see
+`docs/02-system-architecture.md` §2.7.3 for the full comparison.
 
 ---
 
@@ -352,7 +376,7 @@ python ztracer_visualizer/live/main.py --ctf ctf/ --interval 2.0
 1. Identify affected files (domain, application, infrastructure, presentation).
 2. Write/modify domain logic (pure Python, no UI).
 3. Write unit tests in `core/tests/`.
-4. Run all 163 tests — all must pass.
+4. Run all 170 tests — all must pass.
 5. Update the presentation layer (UI widgets).
 6. Manual UI test (launch visualizer).
 
@@ -436,6 +460,13 @@ a trace is loaded. It does not need to be changed.
 
 ### 7.1 Running the Full Test Suite
 
+Single command (recommended — runs all 7 test files at once):
+```bash
+cd zTracer/ztracer_visualizer
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s core/tests -t . -v
+```
+
+Or run each file individually:
 ```bash
 cd zTracer/ztracer_visualizer
 
@@ -448,13 +479,13 @@ python core/tests/domain/test_call_timeline.py -v
 python core/tests/application/test_layout_manager.py -v
 ```
 
-**Total: 163 tests. All must pass before any PR.**
+**Total: 170 tests. All must pass before any PR.**
 
 ### 7.2 Test Suite Overview
 
 | Test File | Tests | What it Tests |
 |-----------|-------|---------------|
-| `test_parsers.py` | 23 | Timestamp parsing, tokenizer, all 6 strategies, viewport query, layout state |
+| `test_parsers.py` | 30 | Timestamp parsing, tokenizer, all 6 strategies, viewport query, layout state, slab block size |
 | `test_analytics.py` | 15 | `ExecutionProfiler.hot_functions`, `HeapReplayer.build_timeline`, edge cases |
 | `test_thread_state.py` | 24 | State machine rules, `StateSegment` invariants, blocking event handling |
 | `test_call_chain_ledger.py` | 27 | `CallChainLedger` build, cross-chain free attribution, `LedgerNode` accounting |
@@ -610,7 +641,7 @@ for cpu_id in range(td.n_cpus):   # auto-detected from trace
 
 Before submitting a pull request:
 
-- [ ] All 163 tests pass (run all 7 test files — see §7.1).
+- [ ] All 170 tests pass (run all 7 test files — see §7.1).
 - [ ] SPDX license header present in all new files.
 - [ ] No hardcoded pixel values or color strings outside `dark_theme.py`.
 - [ ] No PySide6 imports in `core/domain/` or `core/application/`.
@@ -708,3 +739,4 @@ sudo ./setup.sh
 ```bash
 source "$ZEPHYR_WORKSPACE/zephyr_venv/bin/activate"
 source "$ZEPHYR_WORKSPACE/zephyr/zephyr-env.sh"
+```

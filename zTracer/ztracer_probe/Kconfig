@@ -13,66 +13,37 @@ config ZTRACER_PROBE_MOD_ENABLED
 
 if ZTRACER_PROBE_MOD_ENABLED
 
-config ZTRACER_PROBE_MOD_PERIOD_MS
-	int "Sampling period in ms"
-	default 2000
-	range 500 60000
-	help
-	  How often system load is measured and emitted as a named event.
-	  The period is divided into SAMPLER_ITERS sub-windows for averaging.
-
-config ZTRACER_PROBE_MOD_WARMUP_MS
-	int "Warmup period before first sample in ms"
-	default 500
-	range 0 10000
-	help
-	  Time to wait after start before collecting the first sample.
-	  Allows the system to reach steady-state operation.
-
-config ZTRACER_PROBE_MOD_SAMPLER_ITERS
-	int "Load sampler sub-iterations per period"
-	default 4
-	range 1 16
-	help
-	  Number of equal sub-windows within each period. System load is
-	  measured in each sub-window and averaged. Higher values give
-	  smoother readings.
-
 config ZTRACER_PROBE_MOD_STACK_SIZE
 	int "Monitor thread stack size in bytes"
 	default 2048
 	range 1024 4096
 
-config ZTRACER_PROBE_MOD_PRIO
-	int "Monitor thread priority"
-	default 3
-	range 0 14
-	help
-	  Thread priority for the monitoring background thread.
-
-config ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO
-	int "CPU load monitor thread priority"
+config ZTRACER_PROBE_MOD_MONITOR_PRIO
+	int "Probe monitor thread priority"
 	default 2
 	range 0 14
 	help
-	  Priority of the CPU load monitor thread.
+	  Priority of the probe's monitor thread, which samples and emits ALL
+	  perf_* events (CPU load, thread stats, heap, slabs, call stacks, etc.)
 	  Must be set LOWER (numerically smaller) than the application thread
 	  priority so the monitor is never starved under CONFIG_TRACING_ASYNC.
 	  Under CONFIG_TRACING_SYNC the application threads are throttled by
 	  synchronous UART writes, so even priority 10 ran on time.  Under
 	  CONFIG_TRACING_ASYNC the application threads run at full native speed
 	  and completely saturate both CPUs, starving a priority-10 thread for
-	  7+ seconds before the first perf_cpu_load event is emitted.
+	  7+ seconds before the first perf_* event is emitted.
 	  Priority 2 preempts application threads (priority 5+) for < 0.1 ms
 	  once per second — negligible overhead on the measured workload.
 
-config ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS
-	int "CPU load sampling interval in ms"
+config ZTRACER_PROBE_MOD_INTERVAL_MS
+	int "Probe sampling interval in ms"
 	default 1000
 	range 100 10000
 	help
-	  Sampling interval for the CPU load monitor thread.
-	  Uses cpu_load_metric_get(cpu_id) which is delta-based.
+	  Sampling interval for the probe's monitor thread.  Controls how often
+	  ALL polled perf_* events are emitted — CPU load (via
+	  cpu_load_metric_get(cpu_id), which is delta-based), thread stats,
+	  heap/slab snapshots, and call-stack samples.
 
 endif # ZTRACER_PROBE_MOD_ENABLED
 

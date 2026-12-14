@@ -119,6 +119,22 @@ class ThreadLegendPanel(QWidget):
             color = thread_color(tidx)
             self._add_row(tidx, name, color)
 
+    def update_live_trace(self, trace_data: TraceData) -> None:
+        """
+        Incrementally refresh the legend on a live-mode tick.
+
+        Unlike load_trace(), existing rows and their checkbox state
+        (visible/hidden) are preserved — only newly-discovered threads are
+        appended as new rows.  Called on every LiveProvider tick so threads
+        discovered after the first batch also appear in the legend.
+        """
+        for tidx in sorted(trace_data.thread_name_map.keys()):
+            if tidx in self._checkboxes:
+                continue
+            name  = trace_data.thread_name_map[tidx]
+            color = thread_color(tidx)
+            self._add_row(tidx, name, color)
+
     def _clear_legend(self) -> None:
         self._checkboxes.clear()
         # Remove all items except the trailing stretch

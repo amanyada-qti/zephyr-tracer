@@ -12,8 +12,12 @@ Architecture:
   LiveProvider
   ├── CtfStreamListener (QThread)  — runs babeltrace2, parses named events
   │     └── new_events(dict)  signal → LiveProvider._on_new_events()
-  ├── QTimer (refresh_timer)       — triggers CtfStreamListener.poll() every N ms
-  └── ThreadStateMachine           — processes scheduling events incrementally
+  └── QTimer (refresh_timer)       — triggers CtfStreamListener.poll() every N ms
+
+Note: the Thread State Timeline (per-thread RUNNING/READY/BLOCKED lanes) is
+a post-process-only feature and is intentionally not available in Live mode
+(see docs/02-system-architecture.md §2.7.3) — LiveProvider therefore does not
+drive a ThreadStateMachine.
 
 Viewport modes (managed by TimelineViewModel, not this class):
   FOLLOW_LIVE  — viewport auto-scrolls to the latest timestamp
@@ -40,7 +44,6 @@ from PySide6.QtCore import QObject, QTimer
 from core.application.providers.base_provider import TraceProvider
 from core.domain.models.trace import TraceData
 from core.domain.parsers.strategies import build_trace_data
-from core.domain.parsers.thread_state_machine import ThreadStateMachine
 from core.infrastructure.streaming.ctf_stream_listener import CtfStreamListener
 
 _log = logging.getLogger(__name__)
@@ -77,7 +80,6 @@ class LiveProvider(TraceProvider):
 
         self._listener:     Optional[CtfStreamListener] = None
         self._timer:        Optional[QTimer]            = None
-        self._thread_sm:    ThreadStateMachine          = ThreadStateMachine()
         self._initialized:  bool                        = False
 
         # Accumulated events dict — same schema as LineTokenizer output
@@ -163,43 +165,12 @@ class LiveProvider(TraceProvider):
 
         self._trace_data = trace_data
 
-        # Process new scheduling events through the state machine
-        self._process_scheduling_events(new_events)
-
         if not self._initialized:
             self._initialized = True
             _log.debug('LiveProvider: first batch ready — emitting trace_initialized')
             self.trace_initialized.emit(trace_data)
         else:
             self.incremental_update.emit(trace_data, new_events)
-
-        # Re-rank threads after every batch
-        ranked = self._thread_sm.ranked_threads()
-        if ranked:
-            self.ranked_threads_updated.emit(ranked)
-
-    def _process_scheduling_events(self, new_events: dict) -> None:
-        """
-        Feed new scheduling lines to the ThreadStateMachine incrementally.
-
-        The state machine processes raw CTF text lines, so we reconstruct
-        minimal synthetic lines from the structured event tuples.
-        """
-        # thread_switched_in / thread_switched_out / thread_sched_ready are
-        # stored in the events dict by the CtfStreamListener as raw text lines
-        # under the special key '_raw_sched_lines'.
-        raw_lines = new_events.get('_raw_sched_lines', [])
-        if not raw_lines:
-            return
-
-        first_ts_ns = getattr(self._thread_sm, '_first_ts_ns', None)
-        for line in raw_lines:
-            try:
-                self._thread_sm.process_line(line, first_ts_ns)
-                if first_ts_ns is None:
-                    first_ts_ns = getattr(self._thread_sm, '_first_ts_ns', None)
-            except Exception as exc:  # noqa: BLE001
-                _log.debug('ThreadStateMachine.process_line error: %s', exc)
 
     def _on_bt2_not_found(self) -> None:
         self.error.emit(
@@ -242,6 +213,7 @@ class LiveProvider(TraceProvider):
             'perf_heap_alloc':        [],
             'perf_heap_free':         [],
             'perf_heap_max':          [],
+            'perf_heap_pool':         [],
             # ── Heap (per-thread) ─────────────────────────────────────────────
             'perf_heap_tid_alloc':    [],
             'perf_heap_tid_free':     [],
@@ -253,6 +225,7 @@ class LiveProvider(TraceProvider):
             'perf_slab_used':         [],
             'perf_slab_free':         [],
             'perf_slab_max':          [],
+            'perf_slab_info':         [],
             # ── Dynamic RAM ───────────────────────────────────────────────────
             'perf_ram_used':          [],
             'perf_ram_total':         [],
@@ -261,9 +234,11 @@ class LiveProvider(TraceProvider):
             # ── ROM / Flash ───────────────────────────────────────────────────
             'perf_rom_phys':          [],
             'perf_rom_image':         [],
+            'perf_rom_used':          [],
             # ── MMU / memory protection ───────────────────────────────────────
             'perf_mmu_status':        [],
-            'perf_guard_band_size':   [],   # canonical key (firmware emits _siz)
+            'perf_guard_band':        [],
+            'perf_guard_band_size':   [],   # legacy alias key
             # ── Virtual / physical address space ──────────────────────────────
             'perf_vas_pas':           [],
             # ── Demand paging ─────────────────────────────────────────────────
@@ -279,6 +254,7 @@ class LiveProvider(TraceProvider):
             # ── Thread name mappings (dict-valued) ────────────────────────────
             '_thread_names':          {},
             '_native_tid_to_name':    {},
+            '_native_tid_to_prio':    {},
             # ── Heap profiler data (dict-valued) ──────────────────────────────
             '_alloc_callstacks':      {},
             '_thread_heap_peak':      {},

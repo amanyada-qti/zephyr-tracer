@@ -41,7 +41,10 @@ class CtfDecodeError(Exception):
 
 # ── TSDL parsing (metadata) ───────────────────────────────────────────────────
 
-_EVENT_HEADER_FIELDS = [("uint32_t", "timestamp", None), ("uint16_t", "id", None)]
+# Fallback header layout (standard Zephyr CTF: uint32_t timestamp + uint8_t id).
+# Real layout is parsed from metadata by _parse_event_header(); this is only
+# used if 'struct event_header' isn't found there.
+_DEFAULT_EVENT_HEADER_FIELDS = [("uint32_t", "timestamp", None), ("uint8_t", "id", None)]
 _FIELD_RE = re.compile(r"(\w+)\s+(\w+)(?:\[(\d+)\])?")
 
 
@@ -93,6 +96,25 @@ def _parse_fields_block(fields_text: str) -> List[Tuple[str, str, Optional[int]]
     return fields
 
 
+def _parse_event_header(text: str) -> List[Tuple[str, str, Optional[int]]]:
+    """Parse 'struct event_header { ... };' fields from metadata.
+
+    Handles both uint8_t id (standard Zephyr) and uint16_t id (extended
+    targets). Falls back to _DEFAULT_EVENT_HEADER_FIELDS if not found.
+    """
+    m = re.search(r"struct\s+event_header\s*\{", text)
+    if not m:
+        return list(_DEFAULT_EVENT_HEADER_FIELDS)
+
+    block_start = m.end() - 1
+    block_end = _find_balanced(text, block_start)
+    if block_end == -1:
+        return list(_DEFAULT_EVENT_HEADER_FIELDS)
+
+    fields = _parse_fields_block(text[block_start + 1:block_end])
+    return fields if fields else list(_DEFAULT_EVENT_HEADER_FIELDS)
+
+
 class _EventDef(NamedTuple):
     name: str
     fields: List[Tuple[str, str, Optional[int]]]
@@ -142,8 +164,9 @@ def _parse_events(text: str) -> Dict[int, _EventDef]:
 
 
 class _ParsedMetadata(NamedTuple):
-    base_types: Dict[str, Tuple[int, bool, bool]]
-    events: Dict[int, _EventDef]
+    base_types:    Dict[str, Tuple[int, bool, bool]]
+    events:        Dict[int, _EventDef]
+    header_fields: List[Tuple[str, str, Optional[int]]]
 
 
 def _parse_metadata(metadata_path: str) -> _ParsedMetadata:
@@ -163,7 +186,9 @@ def _parse_metadata(metadata_path: str) -> _ParsedMetadata:
     if not events:
         raise CtfDecodeError(f"No event declarations found in {metadata_path}.")
 
-    return _ParsedMetadata(base_types, events)
+    header_fields = _parse_event_header(text)
+
+    return _ParsedMetadata(base_types, events, header_fields)
 
 
 # ── Binary decode ──────────────────────────────────────────────────────────────
@@ -202,76 +227,91 @@ def _format_value(field_name: str, value) -> str:
     return f"{field_name} = {value}"
 
 
-def _decode(ctf_bin_path: str, parsed: _ParsedMetadata, out_path: str) -> int:
+def _decode_lines(data: bytes, parsed: _ParsedMetadata) -> List[str]:
+    """Core decode loop — returns decoded text lines (no file I/O).
+
+    Shared by decode_to_file() (post-process, writes to disk) and
+    decode_to_lines() (live mode, kept entirely in memory so
+    CtfStreamListener.poll() can re-decode a growing binary stream on
+    every tick without touching the filesystem for output).
+    """
     base_types, events = parsed.base_types, parsed.events
-
-    with open(ctf_bin_path, "rb") as f:
-        data = f.read()
-
-    header_size = sum(_field_size(base_types, t, n) for t, _, n in _EVENT_HEADER_FIELDS)
+    header_fields = parsed.header_fields
+    header_size = sum(_field_size(base_types, t, n) for t, _, n in header_fields)
+    # id's type (uint8_t/uint16_t) comes from metadata, not hardcoded.
+    _id_type = next((t for t, n, _ in header_fields if n == "id"), "uint16_t")
 
     virtual_ns = 0
     last_raw_ts = None
-    decoded_count = 0
     offset = 0
+    lines: List[str] = []
 
-    with open(out_path, "w", encoding="utf-8", newline="\n") as out:
-        while offset < len(data):
-            if offset + header_size > len(data):
-                break   # truncated tail (zero-padded) — stop cleanly
+    while offset < len(data):
+        if offset + header_size > len(data):
+            break   # truncated tail (zero-padded) — stop cleanly
 
-            raw_ts, _ = _decode_field(base_types, data, offset, "uint32_t", None)
-            event_id, _ = _decode_field(base_types, data, offset + 4, "uint16_t", None)
-            offset += header_size
+        raw_ts, _ = _decode_field(base_types, data, offset, "uint32_t", None)
+        event_id, _ = _decode_field(base_types, data, offset + 4, _id_type, None)
+        offset += header_size
 
-            event = events.get(event_id)
-            if event is None:
-                break   # unknown event id: stream desync, stop decode
+        event = events.get(event_id)
+        if event is None:
+            break   # unknown event id: stream desync, stop decode
 
-            event_name, fields, has_fields_clause = event
+        event_name, fields, has_fields_clause = event
 
-            record_size = sum(_field_size(base_types, t, n) for t, _, n in fields)
-            if offset + record_size > len(data):
-                break   # truncated record
+        record_size = sum(_field_size(base_types, t, n) for t, _, n in fields)
+        if offset + record_size > len(data):
+            break   # truncated record
 
-            field_strs = []
-            foff = offset
-            for type_name, field_name, array_len in fields:
-                value, consumed = _decode_field(base_types, data, foff, type_name, array_len)
-                field_strs.append(_format_value(field_name, value))
-                foff += consumed
-            offset = foff
+        field_strs = []
+        foff = offset
+        for type_name, field_name, array_len in fields:
+            value, consumed = _decode_field(base_types, data, foff, type_name, array_len)
+            field_strs.append(_format_value(field_name, value))
+            foff += consumed
+        offset = foff
 
-            if last_raw_ts is None:
-                delta = 0
-            elif raw_ts >= last_raw_ts:
-                delta = raw_ts - last_raw_ts
-            else:
-                delta = (raw_ts + (1 << 32)) - last_raw_ts  # 32-bit wrap
-            virtual_ns += delta
-            last_raw_ts = raw_ts
+        if last_raw_ts is None:
+            delta = 0
+        elif raw_ts >= last_raw_ts:
+            delta = raw_ts - last_raw_ts
+        else:
+            delta = (raw_ts + (1 << 32)) - last_raw_ts  # 32-bit wrap
+        virtual_ns += delta
+        last_raw_ts = raw_ts
 
-            total_s = virtual_ns // 1_000_000_000
-            frac_ns = virtual_ns % 1_000_000_000
-            h = int(total_s // 3600) % 100
-            m = int((total_s % 3600) // 60)
-            s = int(total_s % 60)
-            ts_str = f"{h:02d}:{m:02d}:{s:02d}.{frac_ns:09d}"
+        total_s = virtual_ns // 1_000_000_000
+        frac_ns = virtual_ns % 1_000_000_000
+        h = int(total_s // 3600) % 100
+        m = int((total_s % 3600) // 60)
+        s = int(total_s % 60)
+        ts_str = f"{h:02d}:{m:02d}:{s:02d}.{frac_ns:09d}"
 
-            if field_strs:
-                out.write(f"[{ts_str}] {event_name}: {{ {', '.join(field_strs)} }}\n")
-            elif has_fields_clause:
-                out.write(f"[{ts_str}] {event_name}: {{ }}\n")
-            else:
-                out.write(f"[{ts_str}] {event_name}: \n")
+        if field_strs:
+            lines.append(f"[{ts_str}] {event_name}: {{ {', '.join(field_strs)} }}")
+        elif has_fields_clause:
+            lines.append(f"[{ts_str}] {event_name}: {{ }}")
+        else:
+            lines.append(f"[{ts_str}] {event_name}: ")
 
-            decoded_count += 1
+    return lines
 
-    if decoded_count == 0:
+
+def _decode(ctf_bin_path: str, parsed: _ParsedMetadata, out_path: str) -> int:
+    with open(ctf_bin_path, "rb") as f:
+        data = f.read()
+
+    lines = _decode_lines(data, parsed)
+    if not lines:
         raise CtfDecodeError(
             "No events decoded — check that ztrace.bin and metadata match.")
 
-    return decoded_count
+    with open(out_path, "w", encoding="utf-8", newline="\n") as out:
+        for line in lines:
+            out.write(line + "\n")
+
+    return len(lines)
 
 
 # ── Public API ─────────────────────────────────────────────────────────────────
@@ -289,11 +329,14 @@ def resolve_ztrace_dir(raw_input_path: str) -> ZtraceInputs:
 
     Accepts either:
       - a directory containing ztrace.bin (+ sibling 'metadata', + optional
-        *.elf) — the common case, e.g. a folder pulled via adb/QDL, or
-      - a direct path to a .bin file (sibling 'metadata' / *.elf still
-        looked up in its parent directory).
+        *.elf) — the common case, e.g. a folder pulled via adb/QDL,
+      - a directory containing channel0_0 (the live-capture binary stream
+        name used by `stty`+`cat` CTF capture, e.g. live/main.py's --ctf
+        directory), or
+      - a direct path to a .bin/channel0_0 file (sibling 'metadata' / *.elf
+        still looked up in its parent directory).
 
-    Raises CtfDecodeError if no .bin file can be found at all.
+    Raises CtfDecodeError if no binary stream file can be found at all.
     """
     abs_path = os.path.abspath(raw_input_path)
 
@@ -301,9 +344,12 @@ def resolve_ztrace_dir(raw_input_path: str) -> ZtraceInputs:
         ztrace_dir = abs_path
         candidate = os.path.join(ztrace_dir, "ztrace.bin")
         if not os.path.isfile(candidate):
+            candidate = os.path.join(ztrace_dir, "channel0_0")
+        if not os.path.isfile(candidate):
             bins = [f for f in os.listdir(ztrace_dir) if f.lower().endswith(".bin")]
             if not bins:
-                raise CtfDecodeError(f"No .bin file found in directory: {ztrace_dir}")
+                raise CtfDecodeError(
+                    f"No .bin / channel0_0 file found in directory: {ztrace_dir}")
             candidate = os.path.join(ztrace_dir, sorted(bins)[0])
         bin_path = candidate
     elif os.path.isfile(abs_path):
@@ -347,3 +393,33 @@ def decode_to_file(bin_path: str, metadata_path: str, out_path: str) -> int:
 
     parsed = _parse_metadata(metadata_path)
     return _decode(bin_path, parsed, out_path)
+
+
+def decode_to_lines(bin_path: str, metadata_path: str) -> List[str]:
+    """
+    Decode a binary CTF stream (ztrace.bin or a live-capture channel0_0)
+    entirely in memory and return the decoded text lines — no file I/O
+    for the output.
+
+    Used by the Live Dashboard's CtfStreamListener.poll() to re-decode a
+    growing channel0_0 file on every tick without touching the filesystem.
+    Safe to call on a file that is still being written to: the shared
+    _decode_lines() loop stops cleanly at the first truncated/incomplete
+    trailing record instead of raising.
+
+    Raises CtfDecodeError on missing/invalid metadata or an empty/missing
+    binary file.  Returns an empty list (not an error) if the binary file
+    exists but contains no complete event yet — this is expected on the
+    very first poll of a fresh capture.
+    """
+    if not os.path.isfile(bin_path):
+        raise CtfDecodeError(f"Input file not found: {bin_path}")
+    if not metadata_path or not os.path.isfile(metadata_path):
+        raise CtfDecodeError(f"Metadata file not found: {metadata_path}")
+
+    parsed = _parse_metadata(metadata_path)
+    with open(bin_path, "rb") as f:
+        data = f.read()
+    if not data:
+        return []
+    return _decode_lines(data, parsed)

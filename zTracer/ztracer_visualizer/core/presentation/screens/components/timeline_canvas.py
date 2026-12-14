@@ -228,6 +228,12 @@ class _SectionView(QGraphicsView):
         self._apply_transform()
         self._scroll_to(0.0)
 
+    def update_live_trace(self, td: TraceData) -> None:
+        """Refresh trace data for a live tick without resetting zoom/scroll."""
+        self._td  = td
+        self._dur = td.total_duration
+        self._on_viewport_changed(self._vm.t_start, self._vm.t_end)
+
     def _on_viewport_changed(self, t_start: float, t_end: float) -> None:
         """Receive horizontal sync from ViewModel — update transform and scroll."""
         vp_w = max(self.viewport().width(), 1)
@@ -417,6 +423,10 @@ class _TimelineSection(QWidget):
 
     def load_trace(self, td: TraceData) -> None:
         self._view.load_trace(td)
+
+    def update_live_trace(self, td: TraceData) -> None:
+        """Refresh trace data for a live tick without resetting zoom/scroll."""
+        self._view.update_live_trace(td)
 
     @property
     def view(self) -> _SectionView:
@@ -632,7 +642,9 @@ class CpuCoresSection(_TimelineSection):
         vm.visibility_changed.connect(self._on_visibility_changed)
         vm.flags_changed.connect(self._on_flags_changed)
 
-        self.setMinimumHeight(int(NUM_CPUS * _CPU_ROW_H * _Y_SCALE) + 20)
+        fixed_h = int(min(NUM_CPUS, 4) * _CPU_ROW_H * _Y_SCALE) + 20
+        self.setMinimumHeight(fixed_h)
+        self.setMaximumHeight(fixed_h)
 
     def load_trace(self, td: TraceData) -> None:
         self._n_cpus = max(NUM_CPUS, max((s.core_id + 1 for s in td.segments
@@ -646,8 +658,31 @@ class CpuCoresSection(_TimelineSection):
         self._flag_item.set_data([], td.total_duration)
         if self._view is not None and self._view.scene() is not None:
             self._view.scene().setSceneRect(QRectF(0, 0, td.total_duration * 1.02, scene_h))
-        self.setMinimumHeight(int(min(self._n_cpus, 4) * _CPU_ROW_H * _Y_SCALE) + 20)
+        # Fix the section height to the actual CPU count (instead of a
+        # minimum-only height) so QSplitter does not stretch this section
+        # to fill unused vertical space when other sections are absent.
+        fixed_h = int(min(self._n_cpus, 4) * _CPU_ROW_H * _Y_SCALE) + 20
+        self.setMinimumHeight(fixed_h)
+        self.setMaximumHeight(fixed_h)
         super().load_trace(td)
+
+    def update_live_trace(self, td: TraceData) -> None:
+        """Refresh CPU-core segment data for a live tick without resetting zoom/scroll."""
+        self._n_cpus = max(NUM_CPUS, max((s.core_id + 1 for s in td.segments
+                                          if s.is_cpu_row), default=NUM_CPUS))
+        self._yaxis.set_n_cpus(self._n_cpus)
+        self._view.set_n_cpus(self._n_cpus)
+        self._flag_item._total_h = self._n_cpus * _CPU_ROW_H
+        scene_h = self._n_cpus * _CPU_ROW_H
+        self._seg_item.set_data(td.segments, td.total_duration, self._n_cpus)
+        self._mig_item.set_data([], td.total_duration, self._n_cpus)
+        self._flag_item.set_data([], td.total_duration)
+        if self._view is not None and self._view.scene() is not None:
+            self._view.scene().setSceneRect(QRectF(0, 0, td.total_duration * 1.02, scene_h))
+        fixed_h = int(min(self._n_cpus, 4) * _CPU_ROW_H * _Y_SCALE) + 20
+        self.setMinimumHeight(fixed_h)
+        self.setMaximumHeight(fixed_h)
+        super().update_live_trace(td)
 
     def _on_visibility_changed(self) -> None:
         td = self._vm.trace_data
@@ -803,6 +838,16 @@ class CpuLoadSection(_TimelineSection):
             self._view.scene().setSceneRect(QRectF(0, 0, td.total_duration * 1.02, _LOAD_H_SU))
         super().load_trace(td)
 
+    def update_live_trace(self, td: TraceData) -> None:
+        """Refresh load-curve data for a live tick without resetting zoom/scroll."""
+        n_cpus = max(NUM_CPUS, max(
+            (cid + 1 for _, cid, _ in td.cpu_load_events), default=NUM_CPUS))
+        self._yaxis_load.set_n_cpus(n_cpus)
+        self._load_item.set_data(td.cpu_load_events, td.total_duration, n_cpus)
+        if self._view is not None and self._view.scene() is not None:
+            self._view.scene().setSceneRect(QRectF(0, 0, td.total_duration * 1.02, _LOAD_H_SU))
+        super().update_live_trace(td)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CPU Frequency Section
@@ -841,6 +886,12 @@ class CpuFreqSection(_TimelineSection):
         if self._view is not None and self._view.scene() is not None:
             self._view.scene().setSceneRect(QRectF(0, 0, td.total_duration * 1.02, _FREQ_H_SU))
         super().load_trace(td)
+
+    def update_live_trace(self, td: TraceData) -> None:
+        """Refresh freq-section scene bounds for a live tick."""
+        if self._view is not None and self._view.scene() is not None:
+            self._view.scene().setSceneRect(QRectF(0, 0, td.total_duration * 1.02, _FREQ_H_SU))
+        super().update_live_trace(td)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1176,6 +1227,7 @@ class TimelineCanvas(QWidget):
 
         # ── Top row: sidebar spacer + ruler ───────────────────────────────────
         top_row = QWidget(self)
+        top_row.setFixedHeight(44)
         top_hl  = QHBoxLayout(top_row)
         top_hl.setContentsMargins(0, 0, 0, 0)
         top_hl.setSpacing(0)
@@ -1195,6 +1247,15 @@ class TimelineCanvas(QWidget):
         self._splitter.addWidget(self._freq_section)
         if self._sel_section is not None:
             self._splitter.addWidget(self._sel_section)
+        else:
+            # Live mode: all sections above have fixed/capped heights, so an
+            # expanding filler absorbs leftover space instead of QSplitter
+            # stretching a capped section (which distorts the whole layout).
+            filler = QWidget()
+            filler.setStyleSheet(f'background: {BG_DARK};')
+            filler.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            self._splitter.addWidget(filler)
+            self._splitter.setStretchFactor(self._splitter.count() - 1, 1)
         self._splitter.setHandleWidth(4)
         self._splitter.setStyleSheet(
             f'QSplitter::handle {{ background: {SEP_COLOR}; }}')
@@ -1229,6 +1290,19 @@ class TimelineCanvas(QWidget):
         if self._sel_section is not None:
             self._sel_section.load_trace(td)
         self._ruler.set_range(0.0, td.total_duration)
+
+    def update_live_trace(self, td: TraceData) -> None:
+        """
+        Refresh trace data for a live-mode poll tick without resetting the
+        viewport (zoom/scroll/ruler).  load_trace() remains the entry point
+        for the first trace_initialized snapshot only.
+        """
+        self._cores_section.update_live_trace(td)
+        self._load_section.update_live_trace(td)
+        self._freq_section.update_live_trace(td)
+        if self._sel_section is not None:
+            self._sel_section.load_trace(td)
+        self._ruler.set_range(self._vm.t_start, self._vm.t_end)
 
     def load_thread_state_complete(self) -> None:
         """

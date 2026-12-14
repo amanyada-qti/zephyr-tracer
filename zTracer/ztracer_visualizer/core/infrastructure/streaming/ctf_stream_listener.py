@@ -4,12 +4,16 @@
 @file ctf_stream_listener.py
 @brief CTF streaming infrastructure worker for the Live Dashboard.
 
-Runs babeltrace2 on a CTF directory, parses the output into the same
-event-dict schema used by LineTokenizer (domain layer), and emits the
-result as a Qt signal so LiveProvider can merge it into TraceData.
+Decodes a growing CTF capture directory (channel0_0/ztrace.bin + metadata)
+on every poll() call, parses the output into the same event-dict schema
+used by LineTokenizer (domain layer), and emits the result as a Qt signal
+so LiveProvider can merge it into TraceData.
 
 Design decisions:
-  - Runs babeltrace2 as a subprocess on every poll() call (pull model).
+  - Primary decode path: in-process, pure-Python decode via
+    core.infrastructure.ctf_decoder (no subprocess, no babeltrace2
+    dependency).  Falls back to the babeltrace2 subprocess only if the
+    pure-Python decode fails once (e.g. non-standard multi-stream CTF).
   - Tracks per-key watermarks to emit only *new* events on each tick,
     preventing duplicate processing in LiveProvider.
   - Parses perf_tid_map, perf_tname*, and native thread-name definitions
@@ -36,6 +40,7 @@ Event schema emitted via new_events signal:
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import logging
@@ -44,19 +49,24 @@ from typing import Optional
 
 from PySide6.QtCore import QObject, Signal
 
+from core.infrastructure.ctf_decoder import (
+    CtfDecodeError, decode_to_lines, resolve_ztrace_dir,
+)
+
 _log = logging.getLogger(__name__)
 
 # ── Regex patterns ────────────────────────────────────────────────────────────
 
 # Matches babeltrace2 named_event lines:
 # [HH:MM:SS.nnnnnnnnn] ... named_event: { name = "perf_xxx", arg0 = N, arg1 = N }
+# arg0/arg1 accept signed decimal (negative thread priorities) and hex (0x...).
 _NAMED_EVENT_RE = re.compile(
     r'\[(\d{2}:\d{2}:\d{2}\.\d+)\]'
     r'[^\n]*'
     r'named_event:\s*\{'
     r'\s*name\s*=\s*"([^"]{1,64})"'
-    r',\s*arg0\s*=\s*(\d+)'
-    r',\s*arg1\s*=\s*(\d+)'
+    r',\s*arg0\s*=\s*(-?(?:0[xX])?[0-9a-fA-F]+)'
+    r',\s*arg1\s*=\s*(-?(?:0[xX])?[0-9a-fA-F]+)'
     r'\s*\}'
 )
 
@@ -74,6 +84,8 @@ _THREAD_ID_RE = re.compile(
 _THREAD_NAME_RE = re.compile(r'name\s*=\s*"([^"]+)"')
 # Matches cpu_id field in scheduling event lines
 _CPU_ID_RE = re.compile(r'cpu_id\s*=\s*(-?(?:0x)?[0-9a-fA-F]+|-?[0-9]+)')
+# Matches prio field in native thread_switched_in/out lines (and similar)
+_PRIO_RE = re.compile(r'\bprio\s*=\s*(-?\d+)')
 
 
 def _ts_to_seconds(ts_str: str) -> float:
@@ -107,46 +119,47 @@ class CtfStreamListener(QObject):
         self._bt2_warned     = False
         # Per-key watermarks: {event_key: count_seen_in_previous_poll}
         self._key_counts: dict = {}
+        # True once the pure-Python decoder has failed once (e.g. a
+        # non-standard multi-stream CTF layout) — sticks to the babeltrace2
+        # fallback for the rest of this listener's lifetime to avoid
+        # repeatedly retrying a decode that is known to fail.
+        self._use_bt2_fallback = False
 
     # ── Public API ────────────────────────────────────────────────────────────
 
     def poll(self) -> None:
         """
-        Run one babeltrace2 decode cycle and emit new_events if data changed.
+        Run one CTF decode cycle and emit new_events if data changed.
 
-        Called from the main thread via QTimer.  For very large CTF directories
-        this may block briefly; move to a QThread if needed.
+        Primary path: pure-Python in-process decode via ctf_decoder
+        (core.infrastructure.ctf_decoder.decode_to_lines) — no subprocess,
+        no babeltrace2 dependency, works on Windows and Linux.  Safe to call
+        repeatedly on a growing channel0_0/ztrace.bin file while QEMU is
+        still writing to it (decode_to_lines stops cleanly at the first
+        incomplete trailing record).
+
+        Fallback path: babeltrace2 subprocess — used only if the pure-Python
+        decode fails (e.g. a non-standard multi-stream CTF layout) or if it
+        failed once already this session.
+
+        Called from the main thread via QTimer.  For very large CTF
+        directories this may block briefly; move to a QThread if needed.
         """
-        try:
-            result = subprocess.run(
-                ['babeltrace2', self._ctf_dir],
-                capture_output=True, text=True, timeout=15,
-            )
-        except FileNotFoundError:
-            if not self._bt2_warned:
-                self._bt2_warned = True
-                _log.error('babeltrace2 not found in PATH')
-                self.bt2_not_found.emit()
-            return
-        except subprocess.TimeoutExpired:
-            _log.warning('babeltrace2 timed out on %s', self._ctf_dir)
-            return
-        except Exception as exc:  # noqa: BLE001
-            _log.warning('babeltrace2 error: %s', exc)
+        lines: Optional[list] = None
+
+        if not self._use_bt2_fallback:
+            lines = self._poll_pure_python()
+            if lines is None:
+                self._use_bt2_fallback = True
+
+        if lines is None:
+            lines = self._poll_babeltrace2()
+            if lines is None:
+                return
+
+        if not lines:
             return
 
-        if not result.stdout:
-            return
-
-        # Optionally save raw text for debugging / offline replay
-        if self._trace_txt:
-            try:
-                Path(self._trace_txt).parent.mkdir(parents=True, exist_ok=True)
-                Path(self._trace_txt).write_text(result.stdout, encoding='utf-8')
-            except OSError as exc:
-                _log.debug('Could not write trace txt: %s', exc)
-
-        lines = result.stdout.splitlines()
         all_events = self._parse_lines(lines)
 
         # Compute per-key delta (only events added since the last poll)
@@ -178,6 +191,87 @@ class CtfStreamListener(QObject):
 
     # ── Private helpers ───────────────────────────────────────────────────────
 
+    def _poll_pure_python(self) -> Optional[list]:
+        """
+        Decode the CTF directory in-process via ctf_decoder.decode_to_lines().
+
+        Returns the decoded text lines, or None if the pure-Python decode
+        path is not usable for this directory (missing/unsupported metadata,
+        no binary stream file, etc.) so the caller falls back to babeltrace2.
+        An empty list (not None) is returned when the stream file exists
+        but has no complete event yet — normal on the very first poll.
+
+        If the binary stream already contains a non-trivial amount of data
+        (> 64 bytes) but decode_to_lines() still returns zero lines, the
+        decoder could not make sense of the stream at all (e.g. metadata
+        mismatch, desynced capture) — return None here too so the caller
+        falls back to babeltrace2 instead of silently never decoding
+        anything for the rest of the session.
+        """
+        try:
+            inputs = resolve_ztrace_dir(self._ctf_dir)
+            if not inputs.metadata_path:
+                return None
+            lines = decode_to_lines(inputs.bin_path, inputs.metadata_path)
+            if not lines and os.path.getsize(inputs.bin_path) > 64:
+                return None
+        except CtfDecodeError as exc:
+            _log.debug('Pure-Python CTF decode unavailable (%s); '
+                       'falling back to babeltrace2.', exc)
+            return None
+        except OSError as exc:
+            _log.debug('Pure-Python CTF decode I/O error (%s); '
+                       'falling back to babeltrace2.', exc)
+            return None
+
+        if self._trace_txt and lines:
+            try:
+                Path(self._trace_txt).parent.mkdir(parents=True, exist_ok=True)
+                Path(self._trace_txt).write_text(
+                    '\n'.join(lines) + '\n', encoding='utf-8')
+            except OSError as exc:
+                _log.debug('Could not write trace txt: %s', exc)
+
+        return lines
+
+    def _poll_babeltrace2(self) -> Optional[list]:
+        """
+        Fallback: decode the CTF directory via the babeltrace2 subprocess.
+
+        Returns the decoded text lines, or None on any failure (babeltrace2
+        not found, timeout, or no output).
+        """
+        try:
+            result = subprocess.run(
+                ['babeltrace2', self._ctf_dir],
+                capture_output=True, text=True, timeout=15,
+            )
+        except FileNotFoundError:
+            if not self._bt2_warned:
+                self._bt2_warned = True
+                _log.error('babeltrace2 not found in PATH')
+                self.bt2_not_found.emit()
+            return None
+        except subprocess.TimeoutExpired:
+            _log.warning('babeltrace2 timed out on %s', self._ctf_dir)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            _log.warning('babeltrace2 error: %s', exc)
+            return None
+
+        if not result.stdout:
+            return None
+
+        # Optionally save raw text for debugging / offline replay
+        if self._trace_txt:
+            try:
+                Path(self._trace_txt).parent.mkdir(parents=True, exist_ok=True)
+                Path(self._trace_txt).write_text(result.stdout, encoding='utf-8')
+            except OSError as exc:
+                _log.debug('Could not write trace txt: %s', exc)
+
+        return result.stdout.splitlines()
+
     def _parse_lines(self, lines: list) -> dict:
         """
         Parse all babeltrace2 output lines into the event-dict schema.
@@ -199,6 +293,7 @@ class CtfStreamListener(QObject):
         _idx_to_tid: dict = {}
         _idx_to_name_chunks: dict = {}
         _native_tid_to_name: dict = {}
+        _native_tid_to_prio: dict = {}
 
         for line in lines:
 
@@ -214,14 +309,28 @@ class CtfStreamListener(QObject):
                         _native_tid_to_name[tid_full & 0xFFFFFFFF] = m_name.group(1)
                     except (ValueError, OverflowError):
                         pass
+                # thread_switched_in/out report the thread's scheduler
+                # priority directly alongside cpu_id — capture it so
+                # threads without a matching perf_thread_prio event still
+                # show a Priority value in the Details panel.
+                m_prio = _PRIO_RE.search(line)
+                if m_tid and m_prio:
+                    try:
+                        tid_full = int(m_tid.group(1), 0)
+                        _native_tid_to_prio[tid_full & 0xFFFFFFFF] = int(m_prio.group(1))
+                    except (ValueError, OverflowError):
+                        pass
 
             # ── Named perf_* events ───────────────────────────────────────────
             m = _NAMED_EVENT_RE.search(line)
             if m:
                 ts_str = m.group(1)
                 name   = m.group(2).rstrip('\x00').strip()
-                arg0   = int(m.group(3))
-                arg1   = int(m.group(4))
+                try:
+                    arg0 = int(m.group(3), 0)
+                    arg1 = int(m.group(4), 0)
+                except ValueError:
+                    continue
 
                 ts_abs = _ts_to_seconds(ts_str)
                 if first_ts is None:
@@ -305,8 +414,27 @@ class CtfStreamListener(QObject):
             else:
                 _thread_names[idx] = f'thread_{idx}'
 
+        # ── Orphan heap-TID fallback (mirrors LineTokenizer) ──────────────────
+        # perf_heap_tid_alloc/free carry a raw TID that may have no
+        # perf_tid_map entry yet (e.g. heap event arrives before the probe's
+        # periodic perf_tid_map emission).  Inject a synthetic perf_tid_map
+        # entry using the native scheduler name so Memory Dashboard /
+        # System Overview thread-name lookups resolve correctly.
+        _tid_to_idx_rev = {tid: idx for idx, tid in _idx_to_tid.items()}
+        _next_synth_idx = (max(_idx_to_tid.keys(), default=-1) + 1) if _idx_to_tid else 0
+        for _ev_name in ('perf_heap_tid_alloc', 'perf_heap_tid_free'):
+            for _ts_ev, _arg0_ev, _arg1_ev in events.get(_ev_name, []):
+                _heap_tid = int(_arg0_ev) & 0xFFFFFFFF
+                if _heap_tid not in _tid_to_idx_rev and _heap_tid in _native_tid_to_name:
+                    _idx_to_tid[_next_synth_idx]   = _heap_tid
+                    _thread_names[_next_synth_idx] = _native_tid_to_name[_heap_tid]
+                    _tid_to_idx_rev[_heap_tid]      = _next_synth_idx
+                    events['perf_tid_map'].append((0.0, _next_synth_idx, _heap_tid))
+                    _next_synth_idx += 1
+
         events['_thread_names']       = _thread_names
         events['_native_tid_to_name'] = _native_tid_to_name
+        events['_native_tid_to_prio'] = _native_tid_to_prio
 
         return events
 
@@ -328,8 +456,11 @@ class CtfStreamListener(QObject):
         dispatch = {
             # ── CPU / thread ──────────────────────────────────────────────────
             'perf_cpu_load':        ('perf_cpu_load',        (ts, arg0, arg1)),
-            'perf_thread_cpu':      ('perf_thread_cpu',      (ts, arg1, arg0)),
-            'perf_migration':       ('perf_migration',        (ts, arg1, arg0)),
+            # perf_thread_cpu / perf_migration: probe emits (cpu_id, thread_idx)
+            # as (arg0, arg1).  Store as-is (ts, cpu_id, thread_idx) to match
+            # line_tokenizer.py and strategies.py / trace.py consumers.
+            'perf_thread_cpu':      ('perf_thread_cpu',      (ts, arg0, arg1)),
+            'perf_migration':       ('perf_migration',       (ts, arg0, arg1)),
             'perf_thread_prio':     ('perf_thread_prio',     (ts, arg0, arg1)),
             'perf_thread_exec':     ('perf_thread_exec',     (ts, arg0, arg1)),
             'perf_thread_stack':    ('perf_thread_stack',    (ts, arg0, arg1)),
@@ -345,6 +476,7 @@ class CtfStreamListener(QObject):
             'perf_heap_alloc':      ('perf_heap_alloc',      (ts, arg0, arg1)),
             'perf_heap_free':       ('perf_heap_free',       (ts, arg0, arg1)),
             'perf_heap_max':        ('perf_heap_max',        (ts, arg0, arg1)),
+            'perf_heap_pool':       ('perf_heap_pool',       (ts, arg0, arg1)),
             # ── Heap (per-thread) — Memory Dashboard per-thread chart ─────────
             'perf_heap_tid_alloc':  ('perf_heap_tid_alloc',  (ts, arg0, arg1)),
             'perf_heap_tid_free':   ('perf_heap_tid_free',   (ts, arg0, arg1)),
@@ -355,6 +487,8 @@ class CtfStreamListener(QObject):
             'perf_slab_used':       ('perf_slab_used',       (ts, arg0, arg1)),
             'perf_slab_free':       ('perf_slab_free',       (ts, arg0, arg1)),
             'perf_slab_max':        ('perf_slab_max',        (ts, arg0, arg1)),
+            'perf_slab_info':       ('perf_slab_info',       (ts, arg0, arg1)),
+            'perf_slab_blksz':      ('perf_slab_blksz',      (ts, arg0, arg1)),
             # ── Dynamic RAM ───────────────────────────────────────────────────
             'perf_ram_used':        ('perf_ram_used',        (ts, arg0, arg1)),
             'perf_ram_total':       ('perf_ram_total',       (ts, arg0, arg1)),
@@ -363,10 +497,13 @@ class CtfStreamListener(QObject):
             # ── ROM / Flash ───────────────────────────────────────────────────
             'perf_rom_phys':        ('perf_rom_phys',        (ts, arg0, arg1)),
             'perf_rom_image':       ('perf_rom_image',       (ts, arg0, arg1)),
+            'perf_rom_used':        ('perf_rom_used',        (ts, arg0, arg1)),
             # ── MMU / memory protection ───────────────────────────────────────
             'perf_mmu_status':      ('perf_mmu_status',      (ts, arg0, arg1)),
-            # perf_guard_band_siz is the firmware's truncated name; store under
-            # the canonical key so TraceData.guard_band_events finds it.
+            # perf_guard_band is the canonical probe event name; the legacy
+            # truncated aliases are mapped to the same accessor key so
+            # TraceData.guard_band_events finds it regardless of firmware version.
+            'perf_guard_band':      ('perf_guard_band',      (ts, arg0, arg1)),
             'perf_guard_band_siz':  ('perf_guard_band_size', (ts, arg0, arg1)),
             'perf_guard_band_size': ('perf_guard_band_size', (ts, arg0, arg1)),
             # ── Virtual / physical address space ──────────────────────────────
@@ -411,6 +548,7 @@ class CtfStreamListener(QObject):
             'perf_heap_alloc':      [],
             'perf_heap_free':       [],
             'perf_heap_max':        [],
+            'perf_heap_pool':       [],
             # ── Heap (per-thread) ─────────────────────────────────────────────
             'perf_heap_tid_alloc':  [],
             'perf_heap_tid_free':   [],
@@ -422,6 +560,8 @@ class CtfStreamListener(QObject):
             'perf_slab_used':       [],
             'perf_slab_free':       [],
             'perf_slab_max':        [],
+            'perf_slab_info':       [],
+            'perf_slab_blksz':      [],
             # ── Dynamic RAM ───────────────────────────────────────────────────
             'perf_ram_used':        [],
             'perf_ram_total':       [],
@@ -430,9 +570,11 @@ class CtfStreamListener(QObject):
             # ── ROM / Flash ───────────────────────────────────────────────────
             'perf_rom_phys':        [],
             'perf_rom_image':       [],
+            'perf_rom_used':        [],
             # ── MMU / memory protection ───────────────────────────────────────
             'perf_mmu_status':      [],
-            'perf_guard_band_size': [],   # canonical key (firmware emits _siz)
+            'perf_guard_band':      [],
+            'perf_guard_band_size': [],   # legacy alias key
             # ── Virtual / physical address space ──────────────────────────────
             'perf_vas_pas':         [],
             # ── Demand paging ─────────────────────────────────────────────────

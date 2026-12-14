@@ -32,7 +32,7 @@ graph TB
 
         APP -->|"k_malloc, k_sleep, mutex"| KERNEL
         KERNEL -->|"thread_switched_in/out\nisr_enter/exit"| CTF_SUBSYS
-        PROBE -->|"perf_* named events\nevery 2s + on context switch"| CTF_SUBSYS
+        PROBE -->|"perf_* named events\nevery 1s + on context switch"| CTF_SUBSYS
         CTF_SUBSYS -->|"CTF binary stream"| UART["UART / PTY\n/dev/pts/XX"]
     end
 
@@ -125,7 +125,6 @@ git -C $ZEPHYR_BASE apply zTracer/zephyr_patches/ztracer_ctf_changes.patch
 **What the patch adds:**
 - `cpu_id` field to `thread_switched_in` and `thread_switched_out` events.
 - `prio` field to `thread_switched_in` and `thread_switched_out` events.
-- `named_event_ext` CTF type for structured probe events with two integer arguments.
 
 Without this patch, the visualizer falls back to Strategy 3 (polling-based segment
 building), which has lower temporal resolution.
@@ -279,6 +278,7 @@ graph TB
 | `streaming/ctf_stream_listener.py` | `CtfStreamListener` — live babeltrace2 polling |
 | `storage/layout_store_adapter.py` | `LayoutStoreAdapter` — JSON layout persistence |
 | `symbol_resolver/pyelf_adapter.py` | `PyElfAdapter` — ELF file parsing via `pyelftools` |
+| `ctf_decoder.py` | In-process pure-Python CTF decoder (TSDL metadata + binary stream), babeltrace2-compatible fallback |
 
 ### 2.5.4 Presentation Layer
 
@@ -420,12 +420,13 @@ sequenceDiagram
     participant TD as TraceData (incremental)
     participant UI as Dashboards
 
-    QEMU->>CSL: CTF binary stream (babeltrace2 --input-format=ctf)
+    QEMU->>CSL: CTF binary stream (channel0_0 + metadata)
     loop Every interval (default 2s)
-        CSL->>CSL: Poll babeltrace2 output
+        CSL->>CSL: Poll — pure-Python decode (ctf_decoder),
+        CSL->>CSL: falls back to babeltrace2 subprocess on failure
         CSL->>LP: new_events batch
         LP->>TD: Merge into TraceData
-        LP->>UI: data_updated signal
+        LP->>UI: trace_initialized / incremental_update signal
         UI->>UI: Re-render with new data
     end
     Note over UI: "Follow Live" mode: viewport auto-scrolls to latest events
@@ -433,10 +434,15 @@ sequenceDiagram
 ```
 
 **Characteristics:**
-- Trace data arrives in batches every `--interval` seconds (default 2s).
-- `EventsGrid` is disabled (no per-tick table overhead).
-- `RangeSelectionSection` is omitted from the timeline.
-- `HeapProfilerPanel` shows only Tab 1 (Allocations + Leak Report).
+- Trace data arrives in batches every `--interval` seconds (default 2s, minimum 0.5s).
+- Decoding uses the same in-process, pure-Python `ctf_decoder` as post-process
+  mode — no `babeltrace2` dependency in the common case.  `babeltrace2` is
+  used only as an automatic fallback if the pure-Python decode fails once.
+- CPU Timeline, CPU Load, Memory Dashboard (all 4 quadrants + System
+  Overview), Thread Legend, and Selection Details all refresh on every tick.
+- `EventsGrid`, `RangeSelectionSection`, the **Thread State Timeline**
+  (per-thread RUNNING/READY/BLOCKED lanes and its hover tooltips), and the
+  **Heap Profiler** window are all omitted — see §2.7.3.
 - "Follow Live" button: viewport auto-scrolls to the latest events.
 - "Pause/Inspect" button: freezes the viewport for detailed analysis.
 
@@ -444,13 +450,16 @@ sequenceDiagram
 
 | Aspect | Post-Process Mode | Live Streaming Mode |
 |--------|------------------|---------------------|
-| **Data source** | `trace.txt` file | babeltrace2 CTF stream |
+| **Data source** | `ztrace/` folder, `ctf/` folder, or `trace.txt` | `ctf/` folder (CTF capture directory) |
+| **Decoder** | Pure-Python `ctf_decoder` (babeltrace2-compatible fallback for legacy `trace.txt`) | Pure-Python `ctf_decoder`, falls back to `babeltrace2` subprocess |
 | **Entry point** | `post_process/main.py` | `live/main.py` |
 | **Trace completeness** | Full trace at load time | Incremental batches |
 | **EventsGrid** | ✅ Available | ❌ Disabled (performance) |
 | **Range Selection** | ✅ Available | ❌ Disabled |
-| **Heap Profiler tabs** | All 4 tabs | Tab 1 only |
-| **Symbol resolution** | ✅ Full | ✅ Full |
+| **Thread State Timeline** | ✅ Available (lanes + tooltips) | ❌ Disabled |
+| **Heap Profiler** | ✅ Available (all 4 tabs) | ❌ Disabled |
+| **Thread Legend / Selection Details** | ✅ Available | ✅ Available, refreshes every tick |
+| **Symbol resolution** | ✅ Full (Heap Profiler only) | ❌ N/A (Heap Profiler disabled) |
 | **Viewport behavior** | Manual zoom/pan | Follow Live or Pause |
 
 ---
@@ -466,15 +475,22 @@ CTF is the native tracing format of the Zephyr kernel. It is:
 - **Extensible** — the `named_event` type allows the probe to emit arbitrary key-value pairs
   without modifying the CTF metadata schema.
 
-### 2.8.2 Why babeltrace2 as the Decoder?
+### 2.8.2 Why a Pure-Python CTF Decoder (with babeltrace2 as Fallback)?
 
-babeltrace2 is the reference CTF decoder maintained by the LTTng project. Using it as the
-decoding layer means:
-- zTracer does not need to implement CTF binary parsing.
-- Any CTF-compliant trace (not just Zephyr) can be analyzed.
-- The text output format is stable and well-documented.
+Both Post-Process and Live modes decode CTF binary streams in-process via
+`core.infrastructure.ctf_decoder` — a minimal TSDL metadata parser plus a
+binary event-record decoder, verified 0-diff against `babeltrace2` output.
+This means:
+- No `babeltrace2` installation is required in the common case, on either
+  platform.
+- Live mode can safely re-decode a growing `channel0_0` file on every poll
+  tick — the decoder stops cleanly at the first incomplete trailing record.
 
-**Trade-off:** babeltrace2 must be installed on the host. This is a Linux-only dependency.
+**Fallback:** if the pure-Python decode fails once (e.g. an unsupported
+multi-stream CTF layout), the listener falls back to the `babeltrace2`
+subprocess for the rest of the session. `babeltrace2`-decoded `trace.txt`
+files are also still accepted directly in Post-Process mode for legacy/
+scripted use.
 
 ### 2.8.3 Why Clean Architecture?
 
@@ -482,7 +498,7 @@ The clean architecture separation ensures:
 - **Testability:** Domain logic (parsing, analytics) is tested without any UI or I/O.
 - **Dual-mode support:** The same domain layer serves both post-process and live modes.
 - **Maintainability:** UI changes do not affect parsing logic and vice versa.
-- **137 unit tests** cover the domain and application layers with zero UI dependencies.
+- **170 unit tests** cover the domain and application layers with zero UI dependencies.
 
 ### 2.8.4 Why Golden-Angle Thread Colors?
 
