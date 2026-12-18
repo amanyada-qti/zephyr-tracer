@@ -1,5 +1,7 @@
+// Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
 /*
- * SPDX-License-Identifier: Apache-2.0
  *
  * @file dummy_camera.c
  * @brief Dummy Camera Module — simulates full 4K ISP + H.264 encoding pipeline (DEMO ONLY)

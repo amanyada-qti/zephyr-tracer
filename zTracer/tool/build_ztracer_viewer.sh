@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: BSD-3-Clause
-#
+# Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause-Clear
 # build_ztracer_viewer.sh — build a standalone ztracer_viewer executable
 # (PyInstaller) from ztracer_visualizer/.  Requires zephyr-tracer already
 # cloned (ztracer_visualizer/ must be a sibling of tool/).  No babeltrace2
 # needed — decode captures first with: python3 ztrace_decode.py ztrace/
-#
 # Usage:   bash build_ztracer_viewer.sh
 # Output:  zephyr-tracer/executable/linux/ztracer_viewer (replaced on each run)
 set -euo pipefail

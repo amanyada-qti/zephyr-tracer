@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause-Clear
 """
 compare_symbols.py — validate the new single-pass batched symbol resolver
 against the legacy per-PC _ElfResolver.resolve() output.

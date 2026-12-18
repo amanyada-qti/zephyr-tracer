@@ -1,5 +1,7 @@
+// Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
 /*
- * SPDX-License-Identifier: Apache-2.0
  *
  * @file ztracer_fn_trace.c
  * @brief GCC -finstrument-functions hooks for passive function entry/exit tracing.

@@ -1,4 +1,6 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause-Clear
+
 #
 # dummy_apps/CMakeLists.txt
 # Demo modules — completely independent of ztracer_probe and zephyr_app_profiler.

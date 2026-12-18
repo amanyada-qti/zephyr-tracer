@@ -1,4 +1,6 @@
-# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause-Clear
+
 #
 # build_ztracer_viewer.ps1 — build a standalone ztracer_viewer.exe
 # (PyInstaller) from ztracer_visualizer/.  Requires zephyr-tracer already

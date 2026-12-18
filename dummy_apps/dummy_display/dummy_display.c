@@ -1,5 +1,7 @@
+// Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
 /*
- * SPDX-License-Identifier: Apache-2.0
  *
  * @file dummy_display.c
  * @brief Dummy Display Module — simulates frame renderer (DEMO ONLY)

@@ -1,5 +1,7 @@
+// Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
 /*
- * SPDX-License-Identifier: Apache-2.0
  *
  * @file dummy_mem_test.c
  * @brief Dummy Memory Test Module — exact A/B/C/D Call-Chain Ledger analogy
