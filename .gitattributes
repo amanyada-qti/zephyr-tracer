@@ -1,0 +1,34 @@
+# Normalize all text files to LF on commit
+* text=auto
+
+# Source files
+*.c         text eol=lf
+*.h         text eol=lf
+*.py        text eol=lf
+*.sh        text eol=lf
+
+# Config & Build (Zephyr-specific)
+*.conf      text eol=lf
+*.cmake     text eol=lf
+*.overlay   text eol=lf
+*.dts       text eol=lf
+*.dtsi      text eol=lf
+Kconfig     text eol=lf
+CMakeLists.txt text eol=lf
+
+# CI & Repo files
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.md        text eol=lf
+*.txt       text eol=lf
+*.json      text eol=lf
+*.rst       text eol=lf
+
+# Binary files — no line ending conversion
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.elf       binary
+*.bin       binary
+*.a         binary
+*.so        binary
