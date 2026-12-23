@@ -1,3 +1,4 @@
+# Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 # Kconfig — zTracer probe module
 
@@ -27,12 +28,10 @@ config ZTRACER_HEAP_PROFILE
 	def_bool ZTRACER_FP_WALK && HEAP_MEM_POOL_SIZE > 0
 
 config ZTRACER_HEAP_LEDGER
-	bool "Enable full heap allocation ledger"
-	depends on ZTRACER_HEAP_PROFILE
-	default n
-	help
-	  Adds sequence numbers and extra events per alloc/free to pair
-	  each free with its matching alloc. Shadow table grows to 3 KB.
+	# Full heap allocation ledger: sequence numbers + extra events per
+	# alloc/free to pair each free with its matching alloc (shadow table
+	# grows to 3 KB). Always on whenever heap profiling is on.
+	def_bool ZTRACER_HEAP_PROFILE
 
 config ZTRACER_FN_TRACE_APP
 	bool "Enable function entry/exit tracing for synx"
@@ -79,14 +78,32 @@ config ZTRACER_PROBE_MOD_STACK_SIZE
 	default 2048
 	range 1024 4096
 
-config ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO
-	int "CPU load monitor thread priority"
+config ZTRACER_PROBE_MOD_MONITOR_PRIO
+	int "Probe monitor thread priority"
 	default 10
 	range 0 14
+	help
+	  Priority of the probe's monitor thread, which samples and emits ALL
+	  perf_* events (CPU load, thread stats, heap, slabs, call stacks,
+	  etc.).
 
-config ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS
-	int "CPU load sampling interval (ms)"
+config ZTRACER_PROBE_MOD_INTERVAL_MS
+	int "Probe sampling interval (ms)"
 	default 1000
 	range 100 10000
+	help
+	  Sampling interval for the probe's monitor thread.  Controls how
+	  often ALL polled perf_* events are emitted (CPU load, thread stats,
+	  heap/slab snapshots, call-stack samples).
+
+# ── Tests ──────────────────────────────────────────────────────────────────
+
+config ZTRACER_ZTEST
+	bool "Build zTracer ztest suites"
+	default n
+	depends on ZTEST
+	help
+	  Gates tests/ztests/*.c. Off by default so zTracer's tests never run
+	  as a side effect of enabling zTracer in a normal image.
 
 endif # ZTRACER_PROBE_MOD_ENABLED

@@ -1,0 +1,15 @@
+// Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
+/**
+ * @file apss_qemu_cortex_a53_smp.overlay
+ * @brief Device tree overlay for QEMU Cortex-A53 SMP.
+ *
+ * Assigns the existing uart0 node as the CTF tracing UART backend.
+ */
+
+/ {
+	chosen {
+		zephyr,tracing-uart = &uart0;
+	};
+};

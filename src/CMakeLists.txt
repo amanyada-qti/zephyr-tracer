@@ -1,7 +1,10 @@
-# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause-Clear
+
 #
 # src/CMakeLists.txt — zTracer probe source
-# Called via add_subdirectory_ifdef(CONFIG_ZTRACER_PROBE_MOD_ENABLED ...).
+# Called via add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/src ztracer_src)
+# from the component's top-level CMakeLists.txt.
 
 zephyr_library_named(ztracer)
 zephyr_library_sources(ztracer_probe_mod.c)
@@ -12,10 +15,10 @@ zephyr_library_sources(ztracer_probe_mod.c)
 # (gen_metadata_blob.py), defining:
 #     static const char         ztracer_metadata_blob[];
 #     static const unsigned int ztracer_metadata_blob_len;
-# ztracer_metadata.h wraps these behind a small accessor API.  trace_save
-# writes this blob to the target filesystem alongside ztrace.bin so the
-# host never needs a checked-out Zephyr tree to locate the metadata when
-# decoding with babeltrace2.
+# include/ztracer_metadata.h wraps these behind a small accessor API.
+# trace_save writes this blob to the target filesystem alongside ztrace.bin
+# so the host never needs a checked-out Zephyr tree to locate the metadata
+# when decoding with babeltrace2.
 set(ZTRACER_METADATA_FILE
     ${ZEPHYR_BASE}/subsys/tracing/ctf/tsdl/metadata)
 set(ZTRACER_METADATA_BLOB_H
@@ -34,6 +37,9 @@ add_custom_command(
 add_custom_target(ztracer_metadata_blob_h DEPENDS ${ZTRACER_METADATA_BLOB_H})
 add_dependencies(ztracer ztracer_metadata_blob_h)
 
+# ztracer_metadata.h (in ../include) #includes the generated
+# ztracer_metadata_blob.h by quoted name; expose the binary dir it lands in
+# to the "ztracer" library's compile flags so that resolves.
 zephyr_library_include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 # Shell commands (trace_start, trace_stop, trace_status, trace_save)
@@ -71,10 +77,8 @@ endif()
 # Remove once core-zephyr fixes tracing_ctf.h.
 if(CONFIG_TRACING_CTF)
     zephyr_compile_options(
-        $<$<COMPILE_LANGUAGE:C,CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/ztracer_zephyr_compat.h>)
+        $<$<COMPILE_LANGUAGE:C,CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/../include/ztracer_zephyr_compat.h>)
 endif()
-
-zephyr_library_include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 if(CONFIG_TRACING_BACKEND_RAM)
     zephyr_library_include_directories(${ZEPHYR_BASE}/subsys/tracing/include)
@@ -91,6 +95,33 @@ if(CONFIG_ZTRACER_HEAP_PROFILE)
         -Wl,--wrap=k_malloc
         -Wl,--wrap=k_free
         -Wl,--wrap=k_realloc
+    )
+endif()
+
+# ── ztest suites ─────────────────────────────────────────────────────────
+# Exports ZTEST_SOURCES/ZTEST_INCLUDE_DIRS from tests/ztests/CMakeLists.txt.
+# zTracer adds these directly to the "ztracer" zephyr_library via
+# zephyr_library_sources()/zephyr_library_include_directories(), since
+# zTracer itself is a zephyr_library, not an app-direct target.
+if(CONFIG_ZTRACER_ZTEST)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../tests/ztests
+                      ${CMAKE_CURRENT_BINARY_DIR}/ztests)
+    zephyr_library_sources(${ZTEST_SOURCES})
+    zephyr_library_include_directories(${ZTEST_INCLUDE_DIRS})
+
+    # Force-link each ZTEST_SUITE() registration out of the static
+    # libztracer.a archive. ZTEST_SUITE(<suite>, ...) expands to a
+    # file-scope STRUCT_SECTION_ITERABLE object whose only externally
+    # visible symbol is "z_ztest_suite_node_stats_<suite_name>" -- with
+    # nothing else in the "ztracer" library calling into any of the ztest
+    # source files, the linker otherwise drops them even though they are
+    # compiled into libztracer.a, so "ztest list-testsuites"/"run-testsuite"
+    # never see them.
+    zephyr_link_libraries(
+        -Wl,-u,z_ztest_suite_node_stats_ztracer_lifecycle_suite
+        -Wl,-u,z_ztest_suite_node_stats_ztracer_metadata_suite
+        -Wl,-u,z_ztest_suite_node_stats_ztracer_fp_walk_suite
+        -Wl,-u,z_ztest_suite_node_stats_ztracer_heap_suite
     )
 endif()
 

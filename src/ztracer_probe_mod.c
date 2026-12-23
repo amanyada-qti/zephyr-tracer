@@ -1,15 +1,19 @@
-/* SPDX-License-Identifier: BSD-3-Clause */
-/*
- * ztracer_probe_mod.c — system-wide CPU load, thread, and memory monitor
+// Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
+/**
+ * @file ztracer_probe_mod.c
+ * @brief System-wide CPU load, thread, and memory monitor.
  *
- * Passive background observer; discovers all threads via k_thread_foreach_unlocked().
- * Starts automatically via SYS_INIT. Emits CTF named events prefixed with "perf_":
+ * Passive background observer that discovers all threads via
+ * k_thread_foreach_unlocked() and auto-starts via SYS_INIT. Emits CTF named
+ * events prefixed with "perf_":
  *
- *   CPU & thread:  perf_cpu_load, perf_thread_cpu, perf_migration,
- *                  perf_thread_prio, perf_thread_util, perf_thread_stack,
- *                  perf_thread_exec, perf_cpu_exec, perf_cpu_total,
- *                  perf_sys_exec, perf_sys_util
- *   Memory:        perf_heap_*, perf_slab_*, perf_ram_*
+ *   CPU & thread: perf_cpu_load, perf_thread_cpu, perf_migration,
+ *                 perf_thread_prio, perf_thread_util, perf_thread_stack,
+ *                 perf_thread_exec, perf_cpu_exec, perf_cpu_total,
+ *                 perf_sys_exec, perf_sys_util
+ *   Memory:       perf_heap_*, perf_slab_*, perf_ram_*
  */
 
 #include "ztracer_probe_mod.h"
@@ -37,21 +41,15 @@
 #include <zephyr/kernel/mm/demand_paging.h>
 #endif
 #if defined(CONFIG_TRACING_BACKEND_RAM)
-#include <tracing_core.h>   /* is_tracing_enabled(), tracing_cmd_handle() */
+#include <tracing_core.h>     /* is_tracing_enabled(), tracing_cmd_handle() */
+#include <tracing_backend.h>  /* tracing_backend_init(), tracing_backend_get() */
 #endif
 
-/* ── Emit helper ─────────────────────────────────────────────────────────── */
-/*
- * emit() — safe wrapper around sys_trace_named_event.
+/**
+ * @brief Emit a CTF named event, with a compile-time name-length check.
  *
- * CTF named_event name field is a fixed 20-byte array (CTF_MAX_STRING_LEN).
- * The string literal passed here must be ≤ 19 chars so that the NUL
- * terminator fits within the 20-byte struct.  sizeof("name") includes the NUL,
- * so the compile-time check is sizeof(name) <= 20.
- *
- * Any name that is exactly 20 chars (sizeof = 21) overflows the struct by one
- * byte, shifting every subsequent event in the CTF stream and causing
- * babeltrace2 to report "No event class with ID" and abort decoding.
+ * CTF's named_event name field is a fixed 20-byte array. @p name must be
+ * at most 19 characters so the NUL terminator fits.
  */
 #define emit(name, a0, a1)                                                     \
 	do {                                                                   \
@@ -60,16 +58,14 @@
 		sys_trace_named_event((name), (a0), (a1));                     \
 	} while (0)
 
-/* ── Robust thread-name emission ────────────────────────────────────────────
+/**
+ * @brief Emit a thread's name as four 4-byte chunks (perf_tname0..3).
  *
- * Emit the thread name directly from the probe as compact 4-byte chunks.
- * This keeps event names short (avoids named_event string truncation) and
- * makes name resolution independent of native scheduler events.
+ * Splitting the name avoids CTF named_event string-length truncation and
+ * keeps name resolution independent of native scheduler trace events.
  *
- *   perf_tname0(idx, bytes[0..3])
- *   perf_tname1(idx, bytes[4..7])
- *   perf_tname2(idx, bytes[8..11])
- *   perf_tname3(idx, bytes[12..15])
+ * @param idx Thread table index.
+ * @param tid Thread to read the name from.
  */
 static void zt_emit_thread_name(uint32_t idx, k_tid_t tid)
 {
@@ -116,94 +112,94 @@ static void zt_emit_thread_name(uint32_t idx, k_tid_t tid)
 	}
 }
 
-/* ── Thread table ─────────────────────────────────────────────────────────── */
-/*
- * ZT_MAX_THREADS: maximum number of threads tracked per boot.
- *
- * Slots are retired when a thread exits and are NEVER reused.  This is
- * intentional: the parser (line_tokenizer.py) stores one name and one tid
- * per index in last-write-wins dictionaries.  If a slot were reused, the
- * new thread's name would overwrite the old one for the entire trace, and
- * all per-thread metrics (util, stack, call stacks) would be merged onto
- * a single timeline row.
- *
- * When the table is full, a one-time printk warning is emitted and new
- * threads are silently ignored.
- */
-#define ZT_MAX_THREADS     50U   /* max threads tracked per boot */
-#define ZT_CPU_NONE        0xFFU /* sentinel: CPU not yet observed */
+/** @brief Maximum number of threads tracked per boot. Retired slots are
+ *  never reused, so per-thread metrics stay on a stable timeline row. */
+#define ZT_MAX_THREADS     50U
+/** @brief Sentinel CPU id meaning "not yet observed". */
+#define ZT_CPU_NONE        0xFFU
 
-/* Slot state */
-#define ZT_SLOT_FREE       0U    /* never used */
-#define ZT_SLOT_LIVE       1U    /* thread is alive */
-#define ZT_SLOT_RETIRED    2U    /* thread has exited; slot is never reused */
+/** @brief Thread table slot states. */
+#define ZT_SLOT_FREE       0U
+#define ZT_SLOT_LIVE       1U
+#define ZT_SLOT_RETIRED    2U
 
-/* ── Call stack depth ────────────────────────────────────────────────────────
- * Number of FP chain frames captured per allocation (heap profiler)
- * and per thread per interval (thread call stack sampling).
- * Frame 0 = direct caller / LR at context switch.
- * Frames 1..N = callers up the stack.
- * Each extra frame adds one perf_heap_cs / perf_cs_thread CTF event.
- * The FP walk validates every frame (VM-window, stack-bounds, increasing-FP,
- * LR-in-text), so a deeper limit never reads past a valid chain.
- */
+/** @brief Frame-pointer chain depth captured per heap allocation and per
+ *  thread sample. Frame 0 is the direct caller/LR; frames 1..N walk up. */
 #define ZT_CALLSTACK_DEPTH 8U
 
+/** @brief Per-thread tracking slot. */
 static struct {
-	k_tid_t  tid;         /* thread identity (NULL = slot free)    */
-	uint64_t exec_prev;   /* execution_cycles at last interval     */
-	uint32_t last_cpu;    /* CPU seen at last interval             */
-	uint8_t  state;       /* ZT_SLOT_FREE / LIVE / RETIRED         */
+	k_tid_t  tid;
+	uint64_t exec_prev;
+	uint32_t last_cpu;
+	uint8_t  state;
 } zt_tbl[ZT_MAX_THREADS];
 
-/* One-time overflow warning flag */
 static bool zt_tbl_overflow_warned;
 
-/* ── System-wide delta tracking ──────────────────────────────────────────── */
 static uint64_t zt_sys_exec_prev;
 static uint64_t zt_sys_total_prev;
 static bool     zt_init;
-static uint64_t zt_wall_prev;   /* wall-clock timestamp at last interval */
+static uint64_t zt_wall_prev;
 
-/* Emit cycles / ZT_CYCLES_SCALE (KCycles) to fit uint32_t (~19h wrap at 4GHz).
- * Viewer recovers trace-window cycles as (last - first) * ZT_CYCLES_SCALE. */
+/** @brief Cycle-to-KCycle divisor so 32-bit counters don't wrap too soon. */
 #define ZT_CYCLES_SCALE 1000U
 
-/* ── CPU count for per-CPU loops ─────────────────────────────────────────────
- * With SMP=n, the Zephyr scheduler only runs threads on CPU 0.
- * k_thread_runtime_stats_cpu_get(c) and cpu_load_metric_get(c) both call
- * __ASSERT(cpu == 0) when SMP is off, so looping to CONFIG_MP_MAX_NUM_CPUS
- * would assert or report CPU 0 multiple times.
- * Use ZT_NUM_CPUS = 1 when SMP is off, regardless of MP_MAX_NUM_CPUS.
- */
+/** @brief Number of CPUs to loop over for per-CPU metrics.
+ *  On non-SMP builds the Zephyr runtime-stats APIs only accept CPU 0. */
 #ifdef CONFIG_SMP
 #define ZT_NUM_CPUS CONFIG_MP_MAX_NUM_CPUS
 #else
 #define ZT_NUM_CPUS 1
 #endif
 
-/* ── Module state ────────────────────────────────────────────────────────── */
 static volatile bool module_running;
 
-/* ── Buffer-full auto-stop ───────────────────────────────────────────────────
- * Tracks whether the auto-stop message has been printed, so it is only
- * printed once even if the monitor loop runs again after the buffer fills.
- */
+/** @brief One-time "buffer full" warning flag. */
 static bool zt_buf_full_warned;
 
-/* ── Monitor thread ──────────────────────────────────────────────────────── */
+/* See ztracer_probe_mod.h for the public API these implement. */
+#if defined(CONFIG_TRACING_BACKEND_RAM)
+
+bool ztracer_ram_sentinel_active;
+
+/** @brief Fill byte used by ztracer_ram_reset_and_sentinel_fill(). */
+#define ZTRACER_RAM_SENTINEL_BYTE 0xA5U
+
+void ztracer_ram_reset_and_sentinel_fill(uint8_t *buf, uint32_t size)
+{
+	struct tracing_backend *backend = tracing_backend_get("tracing_backend_ram");
+
+	tracing_backend_init(backend);
+	memset(buf, ZTRACER_RAM_SENTINEL_BYTE, size);
+	ztracer_ram_sentinel_active = true;
+}
+
+uint32_t ztracer_ram_fill_level(const uint8_t *buf, uint32_t size)
+{
+	uint8_t boundary_byte = ztracer_ram_sentinel_active ? ZTRACER_RAM_SENTINEL_BYTE : 0U;
+
+	for (int32_t i = (int32_t)size - 1; i >= 0; i--) {
+		if (buf[i] != boundary_byte) {
+			return (uint32_t)(i + 1);
+		}
+	}
+	return 0U;
+}
+
+#endif /* CONFIG_TRACING_BACKEND_RAM */
+
 K_THREAD_STACK_DEFINE(zt_stack, CONFIG_ZTRACER_PROBE_MOD_STACK_SIZE);
 static struct k_thread zt_tcb;
 static k_tid_t         zt_tid;
 
-/* ── Thread snapshot ─────────────────────────────────────────────────────────
- * k_thread_foreach_unlocked() releases the thread-monitor spinlock while
- * calling the callback, so trace events can be emitted safely.  However,
- * the callback must not modify the thread table while the iteration is in
- * progress (the list can change between callbacks).
+/**
+ * @brief Thread-id snapshot buffer for a single monitor pass.
  *
- * Strategy: the callback only copies thread ids into a local snapshot array.
- * All table updates and event emissions happen after the iteration completes.
+ * k_thread_foreach_unlocked() releases the thread-monitor lock while
+ * invoking the callback, so the callback must not mutate the thread table
+ * while iteration is in progress. It only copies thread ids here; all
+ * table updates happen after iteration completes.
  */
 #define ZT_SNAPSHOT_MAX ZT_MAX_THREADS
 static k_tid_t zt_snapshot[ZT_SNAPSHOT_MAX];
@@ -217,10 +213,10 @@ static void zt_snapshot_cb(const struct k_thread *thread, void *user_data)
 	}
 }
 
-/* ── Thread index assignment ─────────────────────────────────────────────── */
-/*
- * Returns the index for tid, or ZT_MAX_THREADS if the table is full.
- * Retired slots are never reused.
+/**
+ * @brief Get or allocate the thread table index for @p tid.
+ * @param tid Thread to look up.
+ * @return Table index, or ZT_MAX_THREADS if the table is full.
  */
 static uint32_t zt_get_idx(k_tid_t tid)
 {
@@ -265,9 +261,11 @@ static uint32_t zt_get_idx(k_tid_t tid)
 	return idx;
 }
 
-/* ── Retire threads that have exited ─────────────────────────────────────────
- * Called after each snapshot.  Any live slot whose tid is not in the snapshot
- * is retired.  Retired slots are never reused (see ZT_MAX_THREADS comment).
+/**
+ * @brief Retire thread-table slots whose thread has exited.
+ *
+ * Called after each snapshot. Any live slot whose tid is absent from the
+ * latest snapshot is marked retired. Retired slots are never reused.
  */
 static void zt_retire_exited_threads(void)
 {
@@ -308,14 +306,11 @@ extern uint8_t ram_tracing[CONFIG_RAM_TRACING_BUFFER_SIZE];
 
 static bool zt_check_and_stop_if_full(void)
 {
-	/* Scan backwards for the last non-zero byte to estimate fill level. */
-	uint32_t used = 0U;
-	for (int32_t i = (int32_t)CONFIG_RAM_TRACING_BUFFER_SIZE - 1; i >= 0; i--) {
-		if (ram_tracing[i] != 0) {
-			used = (uint32_t)(i + 1);
-			break;
-		}
-	}
+	/* See ztracer_probe_mod.h: exact once ram_tracing[] has been
+	 * sentinel-filled (normal case, after the boot gate below), legacy
+	 * last-non-zero-byte scan otherwise (e.g. CONFIG_ZTRACER_BOOT_TIME_ENABLE=y,
+	 * where tracing runs from boot and the buffer is never sentinel-filled). */
+	uint32_t used = ztracer_ram_fill_level(ram_tracing, CONFIG_RAM_TRACING_BUFFER_SIZE);
 
 	uint32_t threshold = CONFIG_RAM_TRACING_BUFFER_SIZE -
 		MIN(CONFIG_RAM_TRACING_BUFFER_SIZE / 100U, 512U);
@@ -327,6 +322,11 @@ static bool zt_check_and_stop_if_full(void)
 		if (!zt_buf_full_warned) {
 			zt_buf_full_warned = true;
 			printk("zTracer: buffer full, tracing disabled\n");
+			/* Latch the stop timestamp at the exact moment the
+			 * buffer fills, so trace_status's "time taken" field
+			 * reflects the real elapsed capture time rather than
+			 * whenever the user happens to type trace_status. */
+			ztracer_notify_trace_stopped();
 		}
 		return true;
 	}
@@ -358,7 +358,7 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 #endif
 
 	while (module_running) {
-		k_sleep(K_MSEC(CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_INTERVAL_MS));
+		k_sleep(K_MSEC(CONFIG_ZTRACER_PROBE_MOD_INTERVAL_MS));
 
 		/* ── Auto-stop when the buffer is full ───────────────────────
 		 * Check before emitting any events this interval.
@@ -405,21 +405,15 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 #endif
 
 		/* ── Thread discovery (snapshot, then process) ───────────────
-		 *
 		 * k_thread_foreach_unlocked() releases the thread-monitor
 		 * spinlock while calling the callback, so trace events can be
 		 * emitted safely from the callback.  We only copy thread ids
 		 * in the callback; all table updates and event emissions happen
-		 * after the iteration.
-		 *
-		 * This also fixes B9: the previous code used k_thread_foreach()
-		 * which held the spinlock (with IRQs masked) while emitting
-		 * synchronous UART events.
+		 * after the iteration completes.
 		 */
 		zt_snapshot_count = 0U;
 		k_thread_foreach_unlocked(zt_snapshot_cb, NULL);
 
-		/* Retire threads that have exited (C2 fix) */
 		zt_retire_exited_threads();
 
 		/* Register any new threads found in the snapshot */
@@ -498,8 +492,8 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 			int prio = k_thread_priority_get(tid);
 			emit("perf_thread_prio", i, (uint32_t)(int32_t)prio);
 
-			/* A1: base.cpu only exists when SMP is enabled.
-			 * On single-core builds, always use CPU 0. */
+			/* base.cpu only exists when SMP is enabled; on
+			 * single-core builds, always use CPU 0. */
 #ifdef CONFIG_SMP
 			uint32_t cpu = (uint32_t)((struct k_thread *)tid)->base.cpu;
 #else
@@ -535,10 +529,8 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 				zt_tbl[i].exec_prev = ts.execution_cycles;
 			}
 
-			/* A6: k_thread_stack_space_get() requires both
-			 * CONFIG_INIT_STACKS and CONFIG_THREAD_STACK_INFO.
-			 * The guard checks only INIT_STACKS in the original code,
-			 * which causes a compile error when THREAD_STACK_INFO=n. */
+			/* k_thread_stack_space_get() requires both
+			 * CONFIG_INIT_STACKS and CONFIG_THREAD_STACK_INFO. */
 #if defined(CONFIG_INIT_STACKS) && defined(CONFIG_THREAD_STACK_INFO)
 			{
 				size_t unused = 0U;
@@ -558,19 +550,18 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 #endif
 
 #if defined(CONFIG_ZTRACER_FP_WALK)
-			/* ── Periodic thread call stack sampling ─────────────────
-			 * Skip the probe's own monitor thread (zt_tid).
-			 * Skip threads that are currently running on any CPU (C1):
-			 *   their saved callee_saved.x29/lr are stale while they run.
-			 * Use validate-then-emit: walk into a local buffer, then
-			 * check the run counter; emit only if the thread did not
-			 * run during the walk.
-			 */
+			/* Periodic thread call stack sampling. Skips the
+			 * probe's own monitor thread (zt_tid) and threads
+			 * currently running on any CPU. */
 			if (tid != zt_tid) {
 				_zt_emit_thread_callstack(i, tid);
 			}
 #endif
 		}
+
+		/* Let the async tracing drain thread catch up before the
+		 * heap/slab burst below, avoiding ring-buffer overflow. */
+		k_yield();
 
 		/* ── 4b. Shadow table overflow diagnostic (ledger mode) ──────── */
 #if defined(CONFIG_ZTRACER_HEAP_LEDGER)
@@ -624,9 +615,13 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 				 * show per-slab capacity. */
 				emit("perf_slab_info", slab_idx, total);
 
-				/* B12: use the real block size from the slab struct
-				 * instead of the previous hard-coded value of 64. */
 				uint32_t blksz = (uint32_t)slab->info.block_size;
+
+				/* perf_slab_blksz: arg0 = slab_idx, arg1 = block_size
+				 * (bytes). Lets the visualiser compute correct byte
+				 * totals per slab instead of assuming a fixed size. */
+				emit("perf_slab_blksz", slab_idx, blksz);
+
 				slab_used_bytes  += used  * blksz;
 				slab_total_bytes += total * blksz;
 				slab_idx++;
@@ -676,9 +671,9 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 #endif
 
 		/* ── 8. Virtual/Physical Address Space info ──────────────── */
-		/* A2: CONFIG_KERNEL_VM_SIZE is only defined when
-		 * CONFIG_KERNEL_VM_SUPPORT=y (kernel/Kconfig.vm:12-99).
-		 * Fall back to the physical SRAM size on non-MMU targets. */
+		/* CONFIG_KERNEL_VM_SIZE is only defined when
+		 * CONFIG_KERNEL_VM_SUPPORT=y. Fall back to the physical
+		 * SRAM size on non-MMU targets. */
 		{
 #if defined(CONFIG_KERNEL_VM_SIZE)
 			uint32_t vas_size = (uint32_t)CONFIG_KERNEL_VM_SIZE;
@@ -728,10 +723,7 @@ static void zt_monitor_fn(void *p1, void *p2, void *p3)
 	}
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- * Public API
- * ═══════════════════════════════════════════════════════════════════════════
- */
+/* ── Public API ───────────────────────────────────────────────────────────── */
 
 int ztracer_probe_mod_init(void)
 {
@@ -762,7 +754,7 @@ int ztracer_probe_mod_start(void)
 		K_THREAD_STACK_SIZEOF(zt_stack),
 		zt_monitor_fn,
 		NULL, NULL, NULL,
-		CONFIG_ZTRACER_PROBE_MOD_CPU_LOAD_MONITOR_PRIO,
+		CONFIG_ZTRACER_PROBE_MOD_MONITOR_PRIO,
 		0,
 		K_NO_WAIT);
 	k_thread_name_set(zt_tid, "zt_monitor");
@@ -792,15 +784,12 @@ int ztracer_probe_mod_set_load_threshold(uint32_t threshold_x10,
 	return 0;
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- * Per-thread heap tracking — GCC/LD --wrap approach
+/**
+ * @name Per-thread heap tracking (GCC/LD --wrap)
  *
- * Intercepts k_malloc / k_free / k_realloc at link time.
- * Zero Zephyr source changes required.
- *
- * Only compiled when CONFIG_ZTRACER_HEAP_PROFILE=y
- * (= ZTRACER_FP_WALK && HEAP_MEM_POOL_SIZE > 0).
- * ═══════════════════════════════════════════════════════════════════════════
+ * Intercepts k_malloc/k_free/k_realloc at link time, with zero Zephyr
+ * source changes. Only compiled when CONFIG_ZTRACER_HEAP_PROFILE=y.
+ * @{
  */
 #if defined(CONFIG_ZTRACER_HEAP_PROFILE)
 
@@ -808,34 +797,19 @@ extern void *__real_k_malloc(size_t size);
 extern void  __real_k_free(void *ptr);
 extern void *__real_k_realloc(void *ptr, size_t size);
 
-/* ── Allocation sequence counter ────────────────────────────────────────────
- * Monotonically increasing ID assigned to each k_malloc call.
- * Used to link perf_heap_alloc_seq + perf_heap_cs events to the
- * corresponding perf_heap_tid_alloc event on the host side.
- * 24-bit range (packed into upper bits of perf_heap_cs arg0).
- */
+/** @brief Monotonic allocation sequence counter (24-bit range), linking
+ *  perf_heap_alloc_seq/perf_heap_cs events to their perf_heap_tid_alloc. */
 #include <zephyr/sys/atomic.h>
 static atomic_t _zt_alloc_seq;
 
-/* Emit call stack frames for the current allocation.
+/**
+ * @brief Emit the frame-pointer call stack for an allocation as
+ *        perf_heap_cs events.
  *
- * Frame 0: walk the FP chain from __builtin_frame_address(0).
- * Frames 1..N: continue up the chain.
- *
- * Event format: perf_heap_cs(arg0, arg1)
- *   arg0 = (seq & 0x00FFFFFF) | (depth << 24)
- *   arg1 = PC address (lower 32 bits of LR)
- *
- * __noinline ensures _zt_emit_callstack has its own stack frame so that
- * __builtin_frame_address(0) reliably gives _zt_emit_callstack's FP.
- *
- * C3: skip the walk in ISR context.  The ISR stack is not the current
- * thread's stack, so the bounds check would reject every frame anyway,
- * but the explicit check avoids the overhead.
+ * @param seq Allocation sequence number to tag each frame with.
  */
 static __noinline void _zt_emit_callstack(uint32_t seq)
 {
-	/* C3: skip in ISR context */
 	if (k_is_in_isr()) {
 		return;
 	}
@@ -874,18 +848,9 @@ static inline bool _zt_heap_track_active(void)
 	return module_running && (zt_tid == NULL || k_current_get() != zt_tid);
 }
 
-/* ── Shadow table: ptr_lo32 → size ──────────────────────────────────────────
- * Stores the allocation size so that the free event can carry it.
- * 256 slots × 8 bytes = 2 KB RAM overhead.
- * ISR-safe via k_spinlock.
- *
- * 64 slots was too small: with heap profiling active the table filled within
- * a few seconds and free-size attribution became incomplete.  256 covers the
- * typical live-allocation count on Balsam APSS without significant RAM cost.
- */
-/* Sentinel: seq value returned when a free has no matching shadow entry. */
+/** @brief Shadow table mapping a live allocation's pointer to its size,
+ *  so the matching free event can report it. ISR-safe via k_spinlock. */
 #define ZT_SEQ_NONE          0x00FFFFFFU
-
 #define ZT_HEAP_SHADOW_SIZE  256U
 
 static struct {
@@ -1089,6 +1054,11 @@ void *__wrap_k_realloc(void *ptr, size_t size)
 			sys_trace_named_event("perf_heap_alloc_tid",
 				new_seq, (uint32_t)(uintptr_t)k_current_get());
 #endif
+			/* Emit the call stack for the new block, mirroring
+			 * __wrap_k_malloc, so the Heap Profiler's Allocation
+			 * Table, Flamegraph, and Call-Chain Ledger (which all
+			 * require perf_heap_cs frames) can see it. */
+			_zt_emit_callstack(new_seq);
 		}
 	}
 	return new_ptr;
@@ -1096,30 +1066,23 @@ void *__wrap_k_realloc(void *ptr, size_t size)
 
 #endif /* CONFIG_ZTRACER_HEAP_PROFILE */
 
-/* ═══════════════════════════════════════════════════════════════════════════
- * Periodic thread call stack sampling
+/**
+ * @name Periodic thread call stack sampling
  *
  * Samples the call stack of every active thread at each probe interval.
- *
- * C1 safety: skip threads that are currently running on any CPU.
- *   While a thread runs, its saved callee_saved.x29/lr are stale (they
- *   describe where it was last switched out, not where it is now).
- *   Reading the stack while it is being modified can produce garbage frames
- *   or, on SMP, a data abort.
- *
- * Validate-then-emit: walk into a local buffer, then check the run counter.
- *   If the thread ran during the walk, discard the frames for this interval.
- *   This avoids emitting inconsistent data without skipping the thread
- *   entirely on every interval.
+ * Skips threads currently running on any CPU (their saved callee-saved
+ * registers are stale while running). Walks into a local buffer first,
+ * then re-checks the thread's run counter before emitting, discarding
+ * the sample if the thread ran during the walk.
  *
  * Event format: perf_cs_thread(arg0, arg1)
  *   arg0 = (thread_idx & 0xFFFF) | (depth << 16)
  *   arg1 = PC address (lower 32 bits of LR)
- * ═══════════════════════════════════════════════════════════════════════════
+ * @{
  */
 #if defined(CONFIG_ZTRACER_FP_WALK)
 
-/* Returns true if tid is currently running on any CPU. */
+/** @brief Check whether @p tid is currently running on any CPU. */
 static bool _zt_thread_is_running(k_tid_t tid)
 {
 #ifdef CONFIG_SMP
@@ -1140,7 +1103,6 @@ static void _zt_emit_thread_callstack(uint32_t thread_idx, k_tid_t tid)
 {
 	struct k_thread *t = (struct k_thread *)tid;
 
-	/* C1: skip threads that are currently running on any CPU. */
 	if (_zt_thread_is_running(tid)) {
 		return;
 	}
@@ -1221,44 +1183,27 @@ static void _zt_emit_thread_callstack(uint32_t thread_idx, k_tid_t tid)
 
 #endif /* CONFIG_ZTRACER_FP_WALK */
 
-/* ═══════════════════════════════════════════════════════════════════════════
- * SYS_INIT auto-start — zero dependency on main application
+/**
+ * @name SYS_INIT auto-start
  *
- * Registers the probe to start automatically during the APPLICATION init level.
- * This guarantees the probe will monitor any application just by being linked.
+ * Registers the probe to start automatically at the APPLICATION init
+ * level, so it monitors any application just by being linked in.
  *
- * Boot gate (B2):
- *   Two modes are selected by CONFIG_ZTRACER_BOOT_TIME_ENABLE:
- *
- *   BOOT_TIME_ENABLE=n (default):
- *     When the RAM tracing backend is selected, tracing is disabled at boot
- *     (APPLICATION/1) so the buffer stays empty until the user runs
- *     trace_start.  This SYS_INIT runs at APPLICATION/CONFIG_APPLICATION_INIT_PRIORITY,
- *     which is typically higher than 1, so the gate fires before the probe
- *     starts.
- *
- *   BOOT_TIME_ENABLE=y:
- *     The boot gate is skipped.  Tracing runs from APPLICATION/0 and events
- *     are written into the RAM buffer immediately.  The buffer fills in ~2.7 s
- *     at full event rate.  Use dump_traces to retrieve the capture.
- *     trace_start / trace_stop still work normally.
- *
- *   When the RAM backend is not selected (e.g. UART backend), there is no
- *   buffer to protect, so the gate is not needed and tracing runs from boot.
- *
- *   The gate was previously in ztracer_shell_dump.c, which meant it was only
- *   active when CONFIG_SHELL=y.  Moving it here ensures it also works when
- *   the shell is disabled.
- * ═══════════════════════════════════════════════════════════════════════════
+ * Boot gate (CONFIG_ZTRACER_BOOT_TIME_ENABLE=n, default): when the RAM
+ * tracing backend is selected, tracing is disabled immediately after
+ * init so the buffer stays empty until trace_start is run.
+ * When CONFIG_ZTRACER_BOOT_TIME_ENABLE=y, the gate is skipped and
+ * tracing runs from boot; trace_start/trace_stop still work normally.
+ * @{
  */
 #if defined(CONFIG_ZTRACER_PROBE_MOD_ENABLED)
 
-/* Boot gate: disable tracing immediately after tracing_init (APPLICATION/0).
- * Skipped when CONFIG_ZTRACER_BOOT_TIME_ENABLE=y so tracing runs from boot. */
 #if defined(CONFIG_TRACING_BACKEND_RAM) && !defined(CONFIG_ZTRACER_BOOT_TIME_ENABLE)
 static int _ztp_boot_gate_init(void)
 {
 	tracing_cmd_handle("disable", 7);
+	ztracer_ram_reset_and_sentinel_fill(ram_tracing, CONFIG_RAM_TRACING_BUFFER_SIZE);
+
 	return 0;
 }
 SYS_INIT(_ztp_boot_gate_init, APPLICATION, 1);

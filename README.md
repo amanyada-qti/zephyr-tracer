@@ -1,3 +1,7 @@
+## License
+
+This project is licensed under the BSD 3-Clause License. See [LICENSE.txt](LICENSE.txt) for details.
+
 # zTracer probe (WASP component)
 
 Target-side probe of [zTracer](https://github.com/qualcomm-zephyr/zephyr-tracer).
@@ -12,14 +16,18 @@ Host-side tools (parser, visualizer) live on the `main` branch of zTracer.
 
 ```text
 zTracer/
+├── CMakeLists.txt                   # component root entry point
 ├── config/
-│   ├── CMakeLists.txt               # component entry point
+│   ├── CMakeLists.txt               # app-area entry point (guards CMakeLists.txt)
 │   ├── Kconfig                      # zTracer options (enabled by default)
 │   ├── prj_balsam_apss_board.conf   # balsam APSS 64-bit
 │   ├── prj_balsam_apss32_board.conf # balsam APSS 32-bit
 │   └── prj_qemu_cortex_a53.conf     # QEMU Cortex-A53 SMP
-├── devicetree/                      # per-board overlays
+├── dts/                             # per-board devicetree overlays
+├── include/                         # public headers
 ├── src/                             # probe implementation
+├── tests/
+│   └── ztests/                      # ztest suites (CONFIG_ZTRACER_ZTEST)
 └── README.md
 ```
 
